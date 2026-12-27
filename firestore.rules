@@ -1,0 +1,266 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Core Security Helpers ---
+    function incoming() { return request.resource.data; }
+    function existing() { return resource.data; }
+    function isSignedIn() { return request.auth != null; }
+    function isOwner(userId) { return isSignedIn() && request.auth.uid == userId; }
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+    function isOptionalBoundedString(data, field, maxLen) {
+      return !(field in data) || (data[field] is string && data[field].size() <= maxLen);
+    }
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+    function isValidStringList(val, maxItems) {
+      return val is list && val.size() <= maxItems && (val.size() == 0 || val[0] is string);
+    }
+
+    // --- Entity Validation Helpers ---
+    function isValidUserProfile(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.displayName, 1, 80) &&
+        isOptionalBoundedString(data, 'email', 160) &&
+        data.assistantMode in ['AUTO', 'MANUAL'] &&
+        data.languageMode in ['BN_EN', 'BN', 'EN'] &&
+        isBoundedString(data.wakeWord, 1, 40) &&
+        isOptionalBoundedString(data, 'voicePinHash', 128) &&
+        isOptionalBoundedString(data, 'voicePinSalt', 64) &&
+        isOptionalBoundedString(data, 'sosContactName', 80) &&
+        isOptionalBoundedString(data, 'sosContactPhone', 32) &&
+        data.darkTheme is bool &&
+        data.drivingModeEnabled is bool &&
+        data.focusModeEnabled is bool &&
+        data.voiceRepliesEnabled is bool &&
+        data.batterySaverThreshold is int &&
+        data.batterySaverThreshold >= 5 && data.batterySaverThreshold <= 50 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidCommandLog(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.rawCommand, 1, 500) &&
+        isBoundedString(data.normalizedIntent, 1, 120) &&
+        isBoundedString(data.actionType, 1, 40) &&
+        data.riskLevel in ['LOW', 'MEDIUM', 'HIGH'] &&
+        data.executionMode in ['AUTO', 'MANUAL'] &&
+        data.status in ['COMPLETED', 'AWAITING_CONFIRM', 'UNDONE', 'CANCELLED', 'FAILED'] &&
+        isBoundedString(data.aiSummary, 1, 1200) &&
+        isOptionalBoundedString(data, 'targetValue', 300) &&
+        isValidStringList(data.steps, 10) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidReminder(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.title, 1, 200) &&
+        data.category in ['GENERAL', 'MEDICINE', 'WATER', 'MEETING', 'BILL', 'SHOPPING', 'TRAVEL'] &&
+        isBoundedString(data.scheduledTimeText, 0, 120) &&
+        isBoundedString(data.locationTag, 0, 120) &&
+        data.completed is bool &&
+        isBoundedString(data.source, 1, 40) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidShortcut(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.triggerPhrase, 1, 60) &&
+        isBoundedString(data.title, 1, 100) &&
+        isValidStringList(data.actions, 10) &&
+        data.autoRun is bool &&
+        data.usageCount is int && data.usageCount >= 0 && data.usageCount <= 1000000 &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidExpense(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.title, 1, 120) &&
+        (data.amount is int || data.amount is float) && data.amount > 0 && data.amount <= 100000000 &&
+        isBoundedString(data.currency, 1, 8) &&
+        isBoundedString(data.category, 1, 40) &&
+        data.entryType in ['EXPENSE', 'INCOME'] &&
+        isBoundedString(data.merchant, 0, 80) &&
+        isBoundedString(data.note, 0, 300) &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidContactRule(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.contactName, 1, 80) &&
+        isBoundedString(data.phoneOrEmail, 0, 120) &&
+        data.relationship in ['OFFICE', 'FAMILY', 'FRIEND', 'VIP'] &&
+        data.replyLanguage in ['BN', 'EN'] &&
+        data.tone in ['FORMAL', 'WARM', 'BRIEF'] &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidMemoryFact(data, userId) {
+      return data.userId == userId &&
+        isBoundedString(data.topic, 1, 100) &&
+        isBoundedString(data.content, 1, 1000) &&
+        data.category in ['HABIT', 'PREFERENCE', 'FEEDBACK', 'CALL_SUMMARY', 'LEARNING'] &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidSecurityAlert(data, userId) {
+      return data.userId == userId &&
+        data.alertType in ['SCAM_LINK', 'SOS_TRIGGER', 'WRONG_PIN', 'PERMISSION_AUDIT'] &&
+        data.severity in ['LOW', 'MEDIUM', 'HIGH'] &&
+        isBoundedString(data.summary, 1, 500) &&
+        isBoundedString(data.sourceText, 0, 1000) &&
+        data.resolved is bool &&
+        isValidTimestamp(data.createdAt) &&
+        isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Strictly Isolated User Profile & Subcollections ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false; // Prevent user enumeration completely
+
+      allow create: if isOwner(userId) &&
+        isValidId(userId) &&
+        incoming().keys().hasAll(['userId', 'displayName', 'assistantMode', 'languageMode', 'wakeWord', 'darkTheme', 'drivingModeEnabled', 'focusModeEnabled', 'voiceRepliesEnabled', 'batterySaverThreshold', 'createdAt', 'updatedAt']) &&
+        incoming().keys().hasOnly(['userId', 'displayName', 'email', 'assistantMode', 'languageMode', 'wakeWord', 'voicePinHash', 'voicePinSalt', 'sosContactName', 'sosContactPhone', 'darkTheme', 'drivingModeEnabled', 'focusModeEnabled', 'voiceRepliesEnabled', 'batterySaverThreshold', 'createdAt', 'updatedAt']) &&
+        isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().userId == existing().userId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'email', 'assistantMode', 'languageMode', 'wakeWord',
+          'voicePinHash', 'voicePinSalt', 'sosContactName', 'sosContactPhone',
+          'darkTheme', 'drivingModeEnabled', 'focusModeEnabled', 'voiceRepliesEnabled',
+          'batterySaverThreshold', 'updatedAt'
+        ]);
+
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      match /command_logs/{logId} {
+        allow get: if isOwner(userId) && isValidId(logId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(logId) &&
+          incoming().keys().hasAll(['userId', 'rawCommand', 'normalizedIntent', 'actionType', 'riskLevel', 'executionMode', 'status', 'aiSummary', 'steps', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'rawCommand', 'normalizedIntent', 'actionType', 'riskLevel', 'executionMode', 'status', 'aiSummary', 'targetValue', 'steps', 'createdAt', 'updatedAt']) &&
+          isValidCommandLog(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(logId) &&
+          isValidCommandLog(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['status', 'aiSummary', 'executionMode', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(logId);
+      }
+
+      match /reminders/{reminderId} {
+        allow get: if isOwner(userId) && isValidId(reminderId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(reminderId) &&
+          incoming().keys().hasAll(['userId', 'title', 'category', 'scheduledTimeText', 'locationTag', 'completed', 'source', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'title', 'category', 'scheduledTimeText', 'locationTag', 'completed', 'source', 'createdAt', 'updatedAt']) &&
+          isValidReminder(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(reminderId) &&
+          isValidReminder(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'category', 'scheduledTimeText', 'locationTag', 'completed', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(reminderId);
+      }
+
+      match /shortcuts/{shortcutId} {
+        allow get: if isOwner(userId) && isValidId(shortcutId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(shortcutId) &&
+          incoming().keys().hasAll(['userId', 'triggerPhrase', 'title', 'actions', 'autoRun', 'usageCount', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'triggerPhrase', 'title', 'actions', 'autoRun', 'usageCount', 'createdAt', 'updatedAt']) &&
+          isValidShortcut(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(shortcutId) &&
+          isValidShortcut(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['triggerPhrase', 'title', 'actions', 'autoRun', 'usageCount', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(shortcutId);
+      }
+
+      match /expenses/{expenseId} {
+        allow get: if isOwner(userId) && isValidId(expenseId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(expenseId) &&
+          incoming().keys().hasAll(['userId', 'title', 'amount', 'currency', 'category', 'entryType', 'merchant', 'note', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'title', 'amount', 'currency', 'category', 'entryType', 'merchant', 'note', 'createdAt', 'updatedAt']) &&
+          isValidExpense(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(expenseId) &&
+          isValidExpense(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['title', 'amount', 'currency', 'category', 'entryType', 'merchant', 'note', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(expenseId);
+      }
+
+      match /contact_rules/{ruleId} {
+        allow get: if isOwner(userId) && isValidId(ruleId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(ruleId) &&
+          incoming().keys().hasAll(['userId', 'contactName', 'phoneOrEmail', 'relationship', 'replyLanguage', 'tone', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'contactName', 'phoneOrEmail', 'relationship', 'replyLanguage', 'tone', 'createdAt', 'updatedAt']) &&
+          isValidContactRule(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(ruleId) &&
+          isValidContactRule(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['contactName', 'phoneOrEmail', 'relationship', 'replyLanguage', 'tone', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(ruleId);
+      }
+
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(memoryId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(memoryId) &&
+          incoming().keys().hasAll(['userId', 'topic', 'content', 'category', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'topic', 'content', 'category', 'createdAt', 'updatedAt']) &&
+          isValidMemoryFact(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(memoryId) &&
+          isValidMemoryFact(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['topic', 'content', 'category', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(memoryId);
+      }
+
+      match /security_alerts/{alertId} {
+        allow get: if isOwner(userId) && isValidId(alertId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(alertId) &&
+          incoming().keys().hasAll(['userId', 'alertType', 'severity', 'summary', 'sourceText', 'resolved', 'createdAt', 'updatedAt']) &&
+          incoming().keys().hasOnly(['userId', 'alertType', 'severity', 'summary', 'sourceText', 'resolved', 'createdAt', 'updatedAt']) &&
+          isValidSecurityAlert(incoming(), userId);
+        allow update: if isOwner(userId) && isValidId(alertId) &&
+          isValidSecurityAlert(incoming(), userId) &&
+          incoming().userId == existing().userId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['resolved', 'summary', 'updatedAt']);
+        allow delete: if isOwner(userId) && isValidId(alertId);
+      }
+    }
+  }
+}

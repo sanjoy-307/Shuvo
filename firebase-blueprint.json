@@ -1,0 +1,180 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user settings and Shuvo AI assistant configuration.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Firebase Auth UID of the owner." },
+        "displayName": { "type": "string", "description": "Display name." },
+        "email": { "type": "string", "description": "Email address (private to owner)." },
+        "assistantMode": { "type": "string", "enum": ["AUTO", "MANUAL"], "description": "Auto executes safe tasks automatically; Manual asks before executing." },
+        "languageMode": { "type": "string", "enum": ["BN_EN", "BN", "EN"], "description": "Preferred speech and reply language." },
+        "wakeWord": { "type": "string", "description": "Wake phrase such as হে শুভ." },
+        "voicePinHash": { "type": "string", "description": "Salted SHA-256 hash of user PIN (never plaintext)." },
+        "voicePinSalt": { "type": "string", "description": "Hex-encoded random salt for PIN hashing." },
+        "sosContactName": { "type": "string", "description": "Trusted emergency contact name." },
+        "sosContactPhone": { "type": "string", "description": "Trusted emergency contact phone number." },
+        "darkTheme": { "type": "boolean", "description": "Whether dark theme is enabled." },
+        "drivingModeEnabled": { "type": "boolean", "description": "Hands-free driving mode flag." },
+        "focusModeEnabled": { "type": "boolean", "description": "Focus / Do Not Disturb preference flag." },
+        "voiceRepliesEnabled": { "type": "boolean", "description": "Speak responses via TTS." },
+        "batterySaverThreshold": { "type": "integer", "description": "Battery percentage threshold for saver prompt (5..50)." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Set via FieldValue.serverTimestamp()." }
+      },
+      "required": ["userId", "displayName", "assistantMode", "languageMode", "wakeWord", "darkTheme", "drivingModeEnabled", "focusModeEnabled", "voiceRepliesEnabled", "batterySaverThreshold", "createdAt", "updatedAt"]
+    },
+    "CommandLog": {
+      "title": "CommandLog",
+      "description": "Private history of executed or planned voice commands for undo and habit insights.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "rawCommand": { "type": "string" },
+        "normalizedIntent": { "type": "string" },
+        "actionType": { "type": "string" },
+        "riskLevel": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"] },
+        "executionMode": { "type": "string", "enum": ["AUTO", "MANUAL"] },
+        "status": { "type": "string", "enum": ["COMPLETED", "AWAITING_CONFIRM", "UNDONE", "CANCELLED", "FAILED"] },
+        "aiSummary": { "type": "string" },
+        "targetValue": { "type": "string" },
+        "steps": { "type": "array", "description": "Up to 10 ordered plan step strings." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "rawCommand", "normalizedIntent", "actionType", "riskLevel", "executionMode", "status", "aiSummary", "steps", "createdAt", "updatedAt"]
+    },
+    "AssistantReminder": {
+      "title": "AssistantReminder",
+      "description": "User reminders including medicine, water, meetings, bills, shopping, and travel.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "category": { "type": "string", "enum": ["GENERAL", "MEDICINE", "WATER", "MEETING", "BILL", "SHOPPING", "TRAVEL"] },
+        "scheduledTimeText": { "type": "string" },
+        "locationTag": { "type": "string" },
+        "completed": { "type": "boolean" },
+        "source": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "category", "scheduledTimeText", "locationTag", "completed", "source", "createdAt", "updatedAt"]
+    },
+    "ShortcutRoutine": {
+      "title": "ShortcutRoutine",
+      "description": "Custom multi-step voice shortcuts like Office Mode.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "triggerPhrase": { "type": "string" },
+        "title": { "type": "string" },
+        "actions": { "type": "array" },
+        "autoRun": { "type": "boolean" },
+        "usageCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "triggerPhrase", "title", "actions", "autoRun", "usageCount", "createdAt", "updatedAt"]
+    },
+    "ExpenseEntry": {
+      "title": "ExpenseEntry",
+      "description": "Private personal budget and mobile banking expense tracker entries.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "title": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" },
+        "category": { "type": "string" },
+        "entryType": { "type": "string", "enum": ["EXPENSE", "INCOME"] },
+        "merchant": { "type": "string" },
+        "note": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "title", "amount", "currency", "category", "entryType", "merchant", "note", "createdAt", "updatedAt"]
+    },
+    "ContactRule": {
+      "title": "ContactRule",
+      "description": "Per-contact reply language and tone rules (Feature #17).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "contactName": { "type": "string" },
+        "phoneOrEmail": { "type": "string" },
+        "relationship": { "type": "string", "enum": ["OFFICE", "FAMILY", "FRIEND", "VIP"] },
+        "replyLanguage": { "type": "string", "enum": ["BN", "EN"] },
+        "tone": { "type": "string", "enum": ["FORMAL", "WARM", "BRIEF"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "contactName", "phoneOrEmail", "relationship", "replyLanguage", "tone", "createdAt", "updatedAt"]
+    },
+    "MemoryFact": {
+      "title": "MemoryFact",
+      "description": "Private learned habits, preferences, call summaries, and correction feedback.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "topic": { "type": "string" },
+        "content": { "type": "string" },
+        "category": { "type": "string", "enum": ["HABIT", "PREFERENCE", "FEEDBACK", "CALL_SUMMARY", "LEARNING"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "topic", "content", "category", "createdAt", "updatedAt"]
+    },
+    "SecurityAlert": {
+      "title": "SecurityAlert",
+      "description": "Scam link alerts, SOS logs, wrong PIN warnings, and permission audits.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "alertType": { "type": "string", "enum": ["SCAM_LINK", "SOS_TRIGGER", "WRONG_PIN", "PERMISSION_AUDIT"] },
+        "severity": { "type": "string", "enum": ["LOW", "MEDIUM", "HIGH"] },
+        "summary": { "type": "string" },
+        "sourceText": { "type": "string" },
+        "resolved": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "alertType", "severity", "summary", "sourceText", "resolved", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Strictly private per-user profile and settings document."
+    },
+    "/users/{userId}/command_logs/{logId}": {
+      "schema": { "$ref": "#/entities/CommandLog" },
+      "description": "Strictly private per-user voice command history."
+    },
+    "/users/{userId}/reminders/{reminderId}": {
+      "schema": { "$ref": "#/entities/AssistantReminder" },
+      "description": "Strictly private per-user reminders and schedules."
+    },
+    "/users/{userId}/shortcuts/{shortcutId}": {
+      "schema": { "$ref": "#/entities/ShortcutRoutine" },
+      "description": "Strictly private per-user multi-step voice shortcuts."
+    },
+    "/users/{userId}/expenses/{expenseId}": {
+      "schema": { "$ref": "#/entities/ExpenseEntry" },
+      "description": "Strictly private per-user budget entries."
+    },
+    "/users/{userId}/contact_rules/{ruleId}": {
+      "schema": { "$ref": "#/entities/ContactRule" },
+      "description": "Strictly private per-user contact reply tone rules."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryFact" },
+      "description": "Strictly private per-user AI memory and learned habits."
+    },
+    "/users/{userId}/security_alerts/{alertId}": {
+      "schema": { "$ref": "#/entities/SecurityAlert" },
+      "description": "Strictly private per-user security alerts and audits."
+    }
+  }
+}

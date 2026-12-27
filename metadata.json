@@ -1,0 +1,6 @@
+{
+  "name": "Shuvo AI",
+  "description": "Bangla & English voice-controlled Android mobile AI assistant with Auto and Manual modes, 60-feature hub, safety confirmations, and private per-user cloud sync.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

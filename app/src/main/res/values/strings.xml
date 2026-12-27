@@ -1,0 +1,12 @@
+<resources>
+    <string name="app_name">Shuvo AI</string>
+    <string name="wake_word_default">হে শুভ</string>
+    <string name="tagline">Your Private Bangla &amp; English Voice AI Assistant</string>
+    <string name="accessibility_service_label">Shuvo AI Screen Assistant</string>
+    <string name="accessibility_service_description">Optional opt-in service allowing Shuvo AI to read on-screen text aloud (Feature 21) and assist with user-approved cross-app actions (Feature 24).</string>
+    <string name="widget_description">Quick voice command and Auto/Manual mode control for Shuvo AI.</string>
+    <string name="tile_label">Shuvo Voice</string>
+    <string name="widget_voice_button">কথা বলুন</string>
+    <string name="widget_mode_auto">অটো মোড</string>
+    <string name="widget_mode_manual">ম্যানুয়াল</string>
+</resources>
