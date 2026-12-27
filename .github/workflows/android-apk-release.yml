@@ -31,8 +31,90 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Set up Android SDK (API 37.0 & Build-Tools 37.0.0)
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          echo "Initial SDK_ROOT=${SDK_ROOT}"
+
+          if [ ! -d "$SDK_ROOT" ] || [ ! -w "$SDK_ROOT" ]; then
+            echo "SDK_ROOT missing or not writable; using ${HOME}/android-sdk"
+            SDK_ROOT="${HOME}/android-sdk"
+            mkdir -p "$SDK_ROOT"
+          fi
+
+          SDKMANAGER=""
+          if [ -x "${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          else
+            FOUND="$(find "${SDK_ROOT}/cmdline-tools" -maxdepth 3 -name sdkmanager -type f 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$FOUND" ]; then
+              chmod +x "$FOUND"
+              SDKMANAGER="$FOUND"
+            fi
+          fi
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found; downloading official Android command-line tools..."
+            TOOLS_URL="$(curl -fsSL https://developer.android.com/studio | grep -oE 'https://dl\.google\.com/android/repository/commandlinetools-linux-[0-9]+_latest\.zip' | head -n 1 || true)"
+            if [ -z "$TOOLS_URL" ]; then
+              TOOLS_URL="https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip"
+            fi
+            echo "Downloading: ${TOOLS_URL}"
+            mkdir -p "${SDK_ROOT}/cmdline-tools"
+            TMP_ZIP="$(mktemp --suffix=.zip)"
+            TMP_DIR="$(mktemp -d)"
+            curl -fsSL "$TOOLS_URL" -o "$TMP_ZIP"
+            unzip -q "$TMP_ZIP" -d "$TMP_DIR"
+            rm -rf "${SDK_ROOT}/cmdline-tools/latest"
+            mv "${TMP_DIR}/cmdline-tools" "${SDK_ROOT}/cmdline-tools/latest"
+            rm -rf "$TMP_ZIP" "$TMP_DIR"
+            SDKMANAGER="${SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+            chmod +x "$SDKMANAGER"
+          fi
+
+          echo "Using sdkmanager: ${SDKMANAGER}"
+          "$SDKMANAGER" --version || true
+
+          echo "Accepting Android SDK licenses..."
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null || true
+          set -o pipefail
+
+          PACKAGES=()
+          [ -d "${SDK_ROOT}/platform-tools" ] || PACKAGES+=("platform-tools")
+          [ -d "${SDK_ROOT}/build-tools/37.0.0" ] || PACKAGES+=("build-tools;37.0.0")
+
+          if [ ${#PACKAGES[@]} -gt 0 ]; then
+            echo "Installing SDK packages: ${PACKAGES[*]}"
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "${PACKAGES[@]}"
+          fi
+
+          if [ ! -d "${SDK_ROOT}/platforms/android-37.0" ] && [ ! -d "${SDK_ROOT}/platforms/android-37" ]; then
+            echo "Installing Android Platform API 37.0..."
+            if ! "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0"; then
+              echo "platforms;android-37.0 failed; checking available android-37 packages..."
+              ALT_PLATFORM="$("$SDKMANAGER" --sdk_root="$SDK_ROOT" --list 2>/dev/null | grep -oE 'platforms;android-37[^[:space:]]*' | head -n 1 || true)"
+              if [ -n "$ALT_PLATFORM" ]; then
+                echo "Installing fallback platform: ${ALT_PLATFORM}"
+                "$SDKMANAGER" --sdk_root="$SDK_ROOT" "$ALT_PLATFORM"
+              else
+                echo "ERROR: No Android 37 platform package found in SDK repository."
+                "$SDKMANAGER" --sdk_root="$SDK_ROOT" --list 2>/dev/null | grep 'platforms;android-' || true
+                exit 1
+              fi
+            fi
+          fi
+
+          echo "ANDROID_HOME=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=${SDK_ROOT}" >> "$GITHUB_ENV"
+          echo "${SDK_ROOT}/platform-tools" >> "$GITHUB_PATH"
+          echo "${SDK_ROOT}/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
+
+          echo "=== Installed SDK Platforms ==="
+          ls -la "${SDK_ROOT}/platforms"
+          echo "=== Installed Build Tools ==="
+          ls -la "${SDK_ROOT}/build-tools"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -60,6 +142,7 @@ jobs:
           fi
 
       - name: Run unit & Robolectric tests
+        id: run-tests
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
       - name: Build Debug APK
@@ -113,7 +196,7 @@ jobs:
           if-no-files-found: error
 
       - name: Upload unit test report
-        if: always()
+        if: always() && steps.run-tests.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
           name: unit-test-reports
