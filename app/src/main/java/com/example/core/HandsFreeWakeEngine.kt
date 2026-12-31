@@ -6,7 +6,7 @@ enum class HandsFreeWakeState(val labelBn: String) {
     STOPPED("বন্ধ"),
     STARTING("চালু হচ্ছে..."),
     STANDBY_LISTENING_VAD("স্ট্যান্ডবাই — ভয়েস অ্যাক্টিভিটি শুনছে (দৃশ্যমান নোটিফিকেশন চালু)"),
-    WAKE_HANDOFF_TO_STT("“Hey Shuvo” যাচাইয়ের জন্য STT চালু হচ্ছে..."),
+    WAKE_HANDOFF_TO_STT("কথা শনাক্ত — “Hey Shuvo” যাচাইয়ের জন্য STT চালু হচ্ছে..."),
     PAUSED_FOR_ACTIVE_STT("কমান্ড শোনা চলছে (স্ট্যান্ডবাই বিরত)"),
     PAUSED_FOR_TTS("Shuvo উত্তর বলছে (ইকো গার্ড চালু)"),
     ERROR_STOPPED("ত্রুটির কারণে বন্ধ হয়েছে"),
@@ -25,6 +25,10 @@ data class HandsFreeWakeSnapshot(
     val audioRecordErrorCount: Int = 0,
     val lastStopReason: String = "",
     val bluetoothRouteMode: BluetoothRouteMode = BluetoothRouteMode.PHONE_SPEAKER_OR_MIC,
+    val detectorType: WakeDetectorType = WakeDetectorType.ENERGY_VAD_CANDIDATE_ONLY,
+    val lastPreRollDurationMs: Long = 0L,
+    val lastPreRollDroppedSamples: Long = 0L,
+    val lastWakeHandoffElapsedMs: Long = -1L,
 )
 
 /**
@@ -50,18 +54,24 @@ interface KeywordSpotterEngine {
  * - It is NOT a custom-trained neural "Hey Shuvo" keyword model.
  */
 class AcousticVoiceActivityDetector(
-    private val minRmsThreshold: Double = 900.0,
+    private val minRmsThreshold: Double = 320.0,
     private val maxRmsCeiling: Double = 32_768.0,
-    private val minZcrRatio: Double = 0.015,
+    private val minZcrRatio: Double = 0.008,
     private val maxZcrRatio: Double = 0.45,
     private val requiredConsecutiveFrames: Int = 3,
     private val cooldownMs: Long = 1_500L,
+    private val useAdaptiveNoiseFloor: Boolean = true,
+    private val allowedDipFrames: Int = 1,
 ) : KeywordSpotterEngine {
     override val engineId: String = "shuvo_pcm_vad_stage1"
     override val supportsDirectPhraseDetection: Boolean = false
 
     private var consecutiveSpeechFrames: Int = 0
+    private var dipFramesUsed: Int = 0
+    private var noiseFloorRms: Double = 140.0
     private var lastTriggerAtMs: Long = -cooldownMs
+    @Volatile var lastMeasuredRms: Double = 0.0
+        private set
 
     override fun processPcmFrame(samples: ShortArray, sampleCount: Int, nowMs: Long): Boolean {
         val len = sampleCount.coerceIn(0, samples.size)
@@ -70,6 +80,7 @@ class AcousticVoiceActivityDetector(
         // Cooldown prevents duplicate burst triggers from the same utterance
         if (nowMs - lastTriggerAtMs < cooldownMs) {
             consecutiveSpeechFrames = 0
+            dipFramesUsed = 0
             return false
         }
 
@@ -86,10 +97,17 @@ class AcousticVoiceActivityDetector(
             }
         }
         val rms = sqrt(sumSq / len)
+        lastMeasuredRms = rms
         val zcr = zeroCrossings.toDouble() / len
 
-        val looksLikeSpeech = rms in minRmsThreshold..maxRmsCeiling && zcr in minZcrRatio..maxZcrRatio
+        val adaptiveFloor = if (useAdaptiveNoiseFloor) {
+            maxOf(minRmsThreshold, minOf(1_200.0, noiseFloorRms * 2.4))
+        } else {
+            minRmsThreshold
+        }
+        val looksLikeSpeech = rms in adaptiveFloor..maxRmsCeiling && zcr in minZcrRatio..maxZcrRatio
         if (looksLikeSpeech) {
+            dipFramesUsed = 0
             consecutiveSpeechFrames++
             if (consecutiveSpeechFrames >= requiredConsecutiveFrames) {
                 consecutiveSpeechFrames = 0
@@ -97,13 +115,23 @@ class AcousticVoiceActivityDetector(
                 return true
             }
         } else {
-            consecutiveSpeechFrames = 0
+            // Update slow noise floor only on non-speech frames within ambient band so loud bursts don't deafen VAD
+            if (useAdaptiveNoiseFloor && rms in 20.0..650.0) {
+                noiseFloorRms = (noiseFloorRms * 0.92) + (rms * 0.08)
+            }
+            if (consecutiveSpeechFrames > 0 && dipFramesUsed < allowedDipFrames && rms >= adaptiveFloor * 0.5) {
+                dipFramesUsed++
+            } else {
+                consecutiveSpeechFrames = 0
+                dipFramesUsed = 0
+            }
         }
         return false
     }
 
     override fun reset() {
         consecutiveSpeechFrames = 0
+        dipFramesUsed = 0
         lastTriggerAtMs = -cooldownMs
     }
 }
@@ -266,6 +294,23 @@ class TwoStageWakeCoordinator(
         }
     }
 
+    /**
+     * Recovers standby if MainActivity never confirmed a wake handoff (e.g. Android BAL block
+     * when screen is locked or app is in background), preventing permanent deadlock.
+     */
+    fun handoffTimedOut(handoffToken: Long): Boolean = synchronized(lock) {
+        if (!snapshot.running || !handoffInFlight || handoffToken != activeHandoffToken) return false
+        val now = clockMs()
+        handoffInFlight = false
+        spotter.reset()
+        resumeAllowedAtMs = now + VoiceTimingConfig.DEFAULT_RELISTEN_DECAY_GUARD_MS
+        snapshot = snapshot.copy(
+            state = HandsFreeWakeState.STANDBY_LISTENING_VAD,
+            lastActivityMs = now,
+        )
+        true
+    }
+
     fun onActiveSttStarted() {
         synchronized(lock) {
             if (!snapshot.running) return
@@ -278,6 +323,8 @@ class TwoStageWakeCoordinator(
     fun onActiveSttFinished() {
         synchronized(lock) {
             if (!snapshot.running) return
+            // Never clobber an active TTS echo-guard pause with a late STT-finish event
+            if (snapshot.state == HandsFreeWakeState.PAUSED_FOR_TTS) return
             val now = clockMs()
             resumeAllowedAtMs = now + VoiceTimingConfig.DEFAULT_RELISTEN_DECAY_GUARD_MS
             spotter.reset()
@@ -300,6 +347,8 @@ class TwoStageWakeCoordinator(
     fun onTtsCompleted() {
         synchronized(lock) {
             if (!snapshot.running) return
+            // Never clobber an active STT barge-in session with a delayed TTS-complete event
+            if (snapshot.state == HandsFreeWakeState.PAUSED_FOR_ACTIVE_STT) return
             val now = clockMs()
             // Enforce centralized echo + relisten decay guard (220ms + 300ms = 520ms)
             resumeAllowedAtMs = now + VoiceTimingConfig.DEFAULT_SPEAKER_ECHO_GUARD_MS + VoiceTimingConfig.DEFAULT_RELISTEN_DECAY_GUARD_MS

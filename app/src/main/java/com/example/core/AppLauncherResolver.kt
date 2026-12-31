@@ -23,6 +23,8 @@ data class InstalledAppEntry(
     val normalizedLabel: String,
     val normalizedPackage: String,
     val activityName: String = "",
+    val isSystemApp: Boolean = false,
+    val isLaunchable: Boolean = true,
 )
 
 data class AppMatchResult(
@@ -137,6 +139,7 @@ object AppLauncherResolver {
         "অ্যালার্ম" to listOf("clock"),
         "ইউটিউব মিউজিক" to listOf("youtube music", "yt music"),
         "ফাইল" to listOf("files", "file manager"),
+        "ফাইলস" to listOf("files", "file manager"),
         "ফাইল ম্যানেজার" to listOf("files", "file manager"),
         "নোট" to listOf("keep", "notes"),
         "নোটস" to listOf("keep", "notes"),
@@ -174,6 +177,27 @@ object AppLauncherResolver {
         "মাইরবি" to listOf("myrobi"),
         "কোরআন" to listOf("quran"),
     )
+
+    private val normalizedAliasMap: Map<String, List<String>> by lazy {
+        val out = LinkedHashMap<String, MutableList<String>>(aliasMap.size * 2)
+        aliasMap.forEach { (k, v) ->
+            val nk = normalizeText(k)
+            val list = out.getOrPut(nk) { mutableListOf() }
+            v.forEach { target ->
+                val nt = normalizeText(target)
+                if (nt !in list) list.add(nt)
+            }
+            val nkCompact = nk.replace(" ", "")
+            if (nkCompact != nk && nkCompact.length >= 2) {
+                val cList = out.getOrPut(nkCompact) { mutableListOf() }
+                v.forEach { target ->
+                    val nt = normalizeText(target)
+                    if (nt !in cList) cList.add(nt)
+                }
+            }
+        }
+        out
+    }
 
     // General Bangla -> Latin phonetic table for ANY unseen Bangla-spoken third-party app name
     private val banglaPhoneticMap: Map<Char, String> = mapOf(
@@ -220,10 +244,35 @@ object AppLauncherResolver {
     private const val APP_CACHE_TTL_MS = 60_000L
     @Volatile private var cachedInstalledApps: List<InstalledAppEntry> = emptyList()
     @Volatile private var cachedAppsTimestampMs: Long = 0L
+    @Volatile private var cachedCapabilityIndex: InstalledAppCapabilityIndex = InstalledAppCapabilityIndex.EMPTY
+
+    internal fun buildReverseAliasLookup(): Map<String, Set<String>> {
+        val out = HashMap<String, MutableSet<String>>()
+        aliasMap.forEach { (alias, targets) ->
+            val normAlias = normalizeText(alias)
+            targets.forEach { target ->
+                val normTarget = normalizeText(target)
+                out.getOrPut(normTarget) { linkedSetOf() }.add(normAlias)
+                out.getOrPut(normTarget.replace(" ", "")) { linkedSetOf() }.add(normAlias)
+            }
+        }
+        return out
+    }
+
+    fun getCachedCapabilityIndex(): InstalledAppCapabilityIndex = cachedCapabilityIndex
+
+    fun buildCapabilityIndex(
+        installedApps: List<InstalledAppEntry>,
+        customAliases: Map<String, String> = emptyMap(),
+    ): InstalledAppCapabilityIndex = InstalledAppCapabilityIndex.build(
+        installedApps = installedApps,
+        customAliases = customAliases,
+    )
 
     fun invalidateAppCache() {
         cachedInstalledApps = emptyList()
         cachedAppsTimestampMs = 0L
+        cachedCapabilityIndex = InstalledAppCapabilityIndex.EMPTY
     }
 
     fun queryInstalledLaunchableApps(context: Context, forceRefresh: Boolean = false): List<InstalledAppEntry> {
@@ -241,20 +290,25 @@ object AppLauncherResolver {
             }
             val fresh = resolved
                 .mapNotNull { info ->
-                    val pkg = info.activityInfo?.packageName ?: return@mapNotNull null
-                    val actName = info.activityInfo?.name.orEmpty()
+                    val actInfo = info.activityInfo ?: return@mapNotNull null
+                    val pkg = actInfo.packageName ?: return@mapNotNull null
+                    val actName = actInfo.name.orEmpty()
                     val label = try {
                         info.loadLabel(pm).toString().trim()
                     } catch (_: Exception) {
                         pkg.substringAfterLast('.')
                     }
                     if (label.isBlank()) return@mapNotNull null
+                    val flags = actInfo.applicationInfo?.flags ?: 0
+                    val isSystem = (flags and android.content.pm.ApplicationInfo.FLAG_SYSTEM) != 0
                     InstalledAppEntry(
                         label = label,
                         packageName = pkg,
                         normalizedLabel = normalizeText(label),
                         normalizedPackage = normalizeText(pkg.substringAfterLast('.')),
                         activityName = actName,
+                        isSystemApp = isSystem,
+                        isLaunchable = actName.isNotBlank(),
                     )
                 }
                 .distinctBy { it.packageName }
@@ -262,6 +316,7 @@ object AppLauncherResolver {
             if (fresh.isNotEmpty()) {
                 cachedInstalledApps = fresh
                 cachedAppsTimestampMs = nowMs
+                cachedCapabilityIndex = InstalledAppCapabilityIndex.build(fresh, nowMs)
             }
             fresh
         } catch (e: Exception) {
@@ -282,8 +337,23 @@ object AppLauncherResolver {
     }
 
     /**
+     * Guard verifying a raw utterance looks like a bare app-name request rather than
+     * a negation, question, story, high-risk instruction, or multi-word sentence.
+     */
+    fun isSafeDirectAppQuery(rawQuery: String): Boolean {
+        val norm = normalizeText(rawQuery)
+        if (norm.length < 2) return false
+        val tokens = norm.split(" ").filter { it.isNotBlank() }
+        if (tokens.size > 4) return false
+        if (rawQuery.contains('?')) return false
+        if (!OfflineCommandParser.isSafeForDirectAppFallback(rawQuery)) return false
+        return true
+    }
+
+    /**
      * Picks the best STT hypothesis among multiple RecognitionResults alternatives
      * by preferring one that parses as a known command or matches an installed app.
+     * NEVER overrides an explicit negative/question utterance with a bare app name.
      */
     fun selectBestCommandHypothesis(
         alternatives: List<String>,
@@ -294,7 +364,14 @@ object AppLauncherResolver {
         if (cleaned.isEmpty()) return ""
         if (cleaned.size == 1) return cleaned.first()
 
-        var bestText = cleaned.first()
+        // If the recognizer's top hypothesis is explicitly negated/question/high-risk, trust it
+        // rather than letting a shorter bare-app hypothesis hijack the user's intent.
+        val top = cleaned.first()
+        if (!OfflineCommandParser.isSafeForDirectAppFallback(top) && OfflineCommandParser.parse(top) == null) {
+            return top
+        }
+
+        var bestText = top
         var bestScore = Int.MIN_VALUE
 
         cleaned.forEachIndexed { idx, candidate ->
@@ -308,9 +385,9 @@ object AppLauncherResolver {
                 } else if (parsed.actionType != "OPEN_APP") {
                     score += 60
                 }
-            } else {
-                val bareMatch = findBestMatch(candidate, installedApps, customAliases = customAliases)
-                if (bareMatch != null && bareMatch.score >= 80) {
+            } else if (isSafeDirectAppQuery(candidate)) {
+                val bareMatch = findBestMatch(candidate, installedApps, minScore = 88, customAliases = customAliases)
+                if (bareMatch != null) {
                     score += 90 + bareMatch.score
                 }
             }
@@ -329,20 +406,18 @@ object AppLauncherResolver {
 
         val candidates = linkedSetOf<String>()
         candidates.add(norm)
-        aliasMap[norm]?.forEach { candidates.add(normalizeText(it)) }
+        normalizedAliasMap[norm]?.forEach { candidates.add(it) }
 
         val normCompact = norm.replace(" ", "")
-        aliasMap.forEach { (key, targets) ->
-            if (norm == key || normCompact == key.replace(" ", "")) {
-                targets.forEach { candidates.add(normalizeText(it)) }
-            }
+        if (normCompact != norm) {
+            normalizedAliasMap[normCompact]?.forEach { candidates.add(it) }
         }
 
         // Compose multi-word Bangla/mixed aliases token-by-token (e.g. "ইউটিউব মিউজিক" -> "youtube music")
         val tokens = norm.split(" ").filter { it.isNotBlank() }
         if (tokens.size >= 2) {
             val mappedTokens = tokens.map { tok ->
-                aliasMap[tok]?.firstOrNull()?.let { normalizeText(it) }
+                normalizedAliasMap[tok]?.firstOrNull()
                     ?: if (tok.any { it in '\u0980'..'\u09FF' }) transliterateBanglaToLatin(tok) else tok
             }
             val joined = mappedTokens.joinToString(" ").trim()
@@ -397,14 +472,25 @@ object AppLauncherResolver {
         val candidates = buildCandidateTerms(rawQuery)
         if (candidates.isEmpty()) return null
 
+        val genericNoiseTokens = setOf("app", "apps", "pro", "lite", "hd", "new", "free", "plus", "mini", "home", "mobile", "android", "com", "org", "net", "google", "system", "the", "my", "this", "that")
+        val effectiveMinScore = maxOf(minScore, 75)
         var best: AppMatchResult? = null
         var bestTiedDifferentPkg = false
 
+        val queryHasBangla = rawQuery.any { it in '\u0980'..'\u09FF' }
+        val strippedNormQuery = normalizeText(stripBanglaAndBanglishAffixes(rawQuery))
+        val aliasDirectTargets = normalizedAliasMap[strippedNormQuery]
+            ?.map { it.replace(" ", "") }
+            ?.toSet()
+            .orEmpty()
+
         for (app in installedApps) {
+            if (!app.isLaunchable) continue
             val labelNorm = app.normalizedLabel
             val labelCompact = labelNorm.replace(" ", "")
+            val labelTokens = labelNorm.split(" ").filter { it.isNotBlank() }
             val pkgTail = app.normalizedPackage
-            val pkgFull = app.packageName.lowercase()
+            val pkgSegments = app.packageName.lowercase().split('.').filter { it.length >= 4 && it !in genericNoiseTokens }
             val labelSkel = consonantSkeleton(labelCompact)
 
             // Secondary exact check against known package IDs
@@ -418,29 +504,49 @@ object AppLauncherResolver {
             var appBestScore = 0
             for (cand in candidates) {
                 val candCompact = cand.replace(" ", "")
+                val candTokens = cand.split(" ").filter { it.isNotBlank() }
                 val candSkel = consonantSkeleton(candCompact)
+                val isOnlyGenericNoise = candTokens.all { it in genericNoiseTokens } || candCompact in genericNoiseTokens
+                val isExplicitAliasHit = candCompact in aliasDirectTargets
                 val score = when {
+                    isOnlyGenericNoise && !isExplicitAliasHit -> 0
                     labelNorm == cand || labelCompact == candCompact -> 100
-                    pkgTail == candCompact -> 96
-                    labelNorm.split(" ").any { it == cand || it == candCompact } -> 92
-                    labelNorm.startsWith(cand) || labelCompact.startsWith(candCompact) -> 88
-                    cand.length >= 3 && (labelNorm.contains(cand) || labelCompact.contains(candCompact)) -> 82
-                    cand.length >= 4 && pkgFull.contains(candCompact) -> 78
+                    pkgTail == candCompact && candCompact.length >= 3 -> 96
+                    candTokens.size == 1 && candCompact.length >= 3 && labelTokens.any { it == candCompact } -> 92
+                    cand.length >= 4 && cand !in genericNoiseTokens &&
+                        (labelTokens.size >= 2 && labelNorm.startsWith("$cand ")) -> 88
+                    candCompact.length >= 5 && pkgSegments.any { it == candCompact } -> 86
+                    candTokens.size >= 2 && labelNorm.startsWith(cand) && labelNorm.length <= cand.length + 10 -> 86
                     else -> {
-                        val simLabel = similarityPercent(candCompact, labelCompact)
-                        val simPkg = similarityPercent(candCompact, pkgTail)
-                        val simSkel = if (candSkel.length >= 3 && labelSkel.length >= 3) {
-                            (similarityPercent(candSkel, labelSkel) * 0.92f).toInt()
-                        } else 0
-                        val bestSim = maxOf(simLabel, simPkg, simSkel)
-                        // Guard against cross-meaning words like 'আকাশ' (akash) vs 'bKash' (diff first char + short word)
-                        val diffFirstCharShortFuzzy = candCompact.length <= 6 &&
-                            labelCompact.isNotEmpty() && candCompact.isNotEmpty() &&
-                            candCompact[0] != labelCompact[0] &&
-                            rawQuery.any { it in '\u0980'..'\u09FF' } &&
-                            candCompact != aliasMap[normalizeText(stripBanglaAndBanglishAffixes(rawQuery))]?.firstOrNull()?.replace(" ", "")
-                        if (diffFirstCharShortFuzzy && bestSim < 92) 0
-                        else if (bestSim >= minScore) bestSim else 0
+                        // Strict typo tolerance ONLY: never guess unrelated fake app names!
+                        val minFuzzyLen = if (isExplicitAliasHit) 3 else 5
+                        if (candCompact.length < minFuzzyLen || labelCompact.length < 4) {
+                            0
+                        } else {
+                            val distLabel = levenshtein(candCompact, labelCompact)
+                            val distPkg = levenshtein(candCompact, pkgTail)
+                            val maxAllowedDist = when {
+                                maxOf(candCompact.length, labelCompact.length) <= 6 -> 1
+                                maxOf(candCompact.length, labelCompact.length) <= 10 -> 2
+                                else -> 2
+                            }
+                            val simLabel = if (distLabel <= maxAllowedDist) similarityPercent(candCompact, labelCompact) else 0
+                            val simPkg = if (distPkg <= maxAllowedDist && pkgTail.length >= 4) similarityPercent(candCompact, pkgTail) else 0
+                            val simSkel = if (distLabel <= maxAllowedDist + 1 && candSkel.length >= 4 && labelSkel.length >= 4 && candSkel == labelSkel) {
+                                (similarityPercent(candCompact, labelCompact) + 10).coerceAtMost(90)
+                            } else 0
+                            val bestSim = maxOf(simLabel, simPkg, simSkel)
+                            // Guard against cross-meaning words with different initial char
+                            val diffFirstChar = labelCompact.isNotEmpty() && candCompact.isNotEmpty() &&
+                                candCompact[0] != labelCompact[0] &&
+                                !isExplicitAliasHit
+                            when {
+                                diffFirstChar && queryHasBangla && bestSim < 92 -> 0
+                                diffFirstChar && candCompact.length <= 7 && bestSim < 88 -> 0
+                                bestSim >= effectiveMinScore -> bestSim
+                                else -> 0
+                            }
+                        }
                     }
                 }
                 if (score > appBestScore) appBestScore = score
@@ -453,8 +559,8 @@ object AppLauncherResolver {
                         score = appBestScore,
                         reason = when {
                             appBestScore >= 92 -> "exact_or_token"
-                            appBestScore >= 78 -> "substring"
-                            else -> "fuzzy_or_phonetic"
+                            appBestScore >= 86 -> "segment_or_prefix"
+                            else -> "strict_typo_fuzzy"
                         }
                     )
                     bestTiedDifferentPkg = false
@@ -466,7 +572,7 @@ object AppLauncherResolver {
                 }
             }
         }
-        val finalBest = best?.takeIf { it.score >= minScore } ?: return null
+        val finalBest = best?.takeIf { it.score >= effectiveMinScore } ?: return null
         // Never silently pick an arbitrary app when multiple distinct packages tie on a non-exact match
         if (bestTiedDifferentPkg && finalBest.score < 100) return null
         return finalBest
@@ -537,14 +643,8 @@ object AppLauncherResolver {
                     return startLaunchIntent(context, cleaned, pkg, launchIntent, "known_package_direct")
                 }
             }
-            if (cand == "youtube") {
-                val ytScheme = Intent(Intent.ACTION_VIEW, Uri.parse("https://www.youtube.com")).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                if (tryStart(context, ytScheme)) {
-                    return AppLaunchOutcome.Launched("YouTube (Web)", "web.youtube", "https_fallback")
-                }
-            }
+            // ZERO-WRONG-ACTION LAW: Never silently open Chrome/browser via https://www.youtube.com
+            // when the YouTube app is NOT installed on the device. Return honest NotFound instead.
         }
 
         // Android system category fallbacks for core built-in apps
@@ -583,19 +683,21 @@ object AppLauncherResolver {
     }
 
     private fun tryLaunchBySystemCategory(context: Context, candidates: List<String>): AppLaunchOutcome? {
+        // Only generic category nouns map to Android system categories — NEVER substitute
+        // a different app when the user requested a specific missing third-party brand (e.g. Spotify/Chrome/Gmail).
         val mappings = listOf(
             setOf("camera") to Pair("Camera", Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA)),
             setOf("gallery", "photos") to Pair("Gallery", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_GALLERY)),
-            setOf("browser", "chrome") to Pair("Browser", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER)),
+            setOf("browser") to Pair("Browser", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_BROWSER)),
             setOf("settings") to Pair("Settings", Intent(Settings.ACTION_SETTINGS)),
             setOf("contacts") to Pair("Contacts", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CONTACTS)),
             setOf("messages", "messaging", "sms") to Pair("Messages", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MESSAGING)),
-            setOf("music", "spotify") to Pair("Music", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MUSIC)),
+            setOf("music") to Pair("Music", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MUSIC)),
             setOf("phone", "dialer") to Pair("Phone", Intent(Intent.ACTION_DIAL)),
-            setOf("maps", "google maps") to Pair("Maps", Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0"))),
+            setOf("maps") to Pair("Maps", Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0"))),
             setOf("calculator") to Pair("Calculator", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALCULATOR)),
             setOf("calendar") to Pair("Calendar", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_CALENDAR)),
-            setOf("gmail", "email") to Pair("Email", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_EMAIL)),
+            setOf("email") to Pair("Email", Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_EMAIL)),
         )
         for ((keys, pair) in mappings) {
             if (candidates.any { it in keys }) {
@@ -633,6 +735,9 @@ object AppLauncherResolver {
 
     fun normalizeText(input: String): String = input
         .lowercase()
+        .replace("\u09AF\u09BC", "\u09DF") // য় (decomposed -> precomposed)
+        .replace("\u09A1\u09BC", "\u09DC") // ড়
+        .replace("\u09A2\u09BC", "\u09DD") // ঢ়
         .replace(Regex("[\u200C\u200D]"), "")
         .replace(Regex("[.,!?।:;'\"()\\[\\]{}\\-_]+"), " ")
         .replace(Regex("\\s+"), " ")

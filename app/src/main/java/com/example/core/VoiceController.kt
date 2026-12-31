@@ -116,7 +116,8 @@ object VoicePersonaSelector {
         else score += 40 // neutral/unknown gender still preferred over confirmed male
 
         if (locLower == targetLower) score += 60
-        if (spec.isNetwork) score += 35
+        // Prefer fast, reliable on-device female voices over slow/flaky network voices
+        if (!spec.isNetwork) score += 45 else score += 15
         score += (spec.quality / 10).coerceIn(0, 60)
         if (spec.name.lowercase().contains("wavenet") || spec.name.lowercase().contains("neural")) score += 25
         return score
@@ -206,17 +207,27 @@ object TtsTextChunker {
      */
     fun chunkFirstFast(
         raw: String,
-        firstChunkMaxChars: Int = 140,
+        firstChunkMaxChars: Int = 200,
         restChunkMaxChars: Int = 360,
     ): List<String> {
         val cleaned = raw.replace(Regex("\\s+"), " ").trim()
         if (cleaned.isEmpty()) return emptyList()
         if (cleaned.length <= firstChunkMaxChars) return listOf(cleaned)
 
-        val splitMatch = Regex("[।.!?]\\s+|[,;—–]\\s+").findAll(cleaned)
+        // Prioritize full sentence boundaries (।, ., !, ?) so Android TTS never inserts
+        // awkward robotic mid-sentence pauses at commas on short/medium Bangla replies.
+        val sentenceCut = Regex("[।.!?]\\s+").findAll(cleaned)
             .map { it.range.last + 1 }
             .firstOrNull { it in 18..firstChunkMaxChars }
-        val firstCut = splitMatch
+        val clauseCut = if (sentenceCut == null) {
+            Regex("[,;—–]\\s+").findAll(cleaned)
+                .map { it.range.last + 1 }
+                .lastOrNull { it in 48..firstChunkMaxChars }
+        } else {
+            null
+        }
+        val firstCut = sentenceCut
+            ?: clauseCut
             ?: cleaned.lastIndexOf(' ', firstChunkMaxChars).takeIf { it > 18 }
             ?: firstChunkMaxChars.coerceAtMost(cleaned.length)
 
@@ -372,7 +383,7 @@ class VoiceController(
     private var focusRequest: AudioFocusRequest? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
-    private var ttsReady: Boolean = false
+    @Volatile private var ttsReady: Boolean = false
     private var ttsSpeechRate: Float = DEFAULT_FEMALE_RATE
     private var ttsPitch: Float = DEFAULT_FEMALE_PITCH
     @Volatile private var offlinePreferred: Boolean = false
@@ -384,29 +395,66 @@ class VoiceController(
     @Volatile private var speechHasStarted: Boolean = false
     @Volatile private var firstPartialRecorded: Boolean = false
     @Volatile private var sessionStartedAtMs: Long = 0L
+    @Volatile private var lastRecognizerDestroyedAtMs: Long = 0L
+    @Volatile private var lastReadyAtMs: Long = 0L
+    @Volatile private var lastSpeechStartAtMs: Long = 0L
+    @Volatile private var lastEosAtMs: Long = 0L
+    @Volatile private var lastStartToReadyMs: Long = -1L
+    @Volatile private var lastReadyToSpeechMs: Long = -1L
+    @Volatile private var lastEosToFinalMs: Long = -1L
+    @Volatile private var lastRouteSwitchCount: Int = 0
     @Volatile private var preSpeechRearmsUsed: Int = 0
     private val transcriptStabilizer = TranscriptStabilizer()
     private val traceRecorder = VoiceTraceRecorder()
+    private val micOwnership = MicOwnershipCoordinator()
     private val sessionGuard = VoiceSessionGuard()
     private val ttsGuard = TtsCallbackGuard()
+    private var pendingColdStartSpeak: (() -> Unit)? = null
+    private var pendingColdStartRequestedAtMs: Long = 0L
     private var localeAttemptIndex: Int = 0
     private var busyRetryDone: Boolean = false
+    private var audioRetryDone: Boolean = false
+    private var serverRetryDone: Boolean = false
+    private var bnEnNoMatchLocaleRetryDone: Boolean = false
+    private var offlineFallbackDone: Boolean = false
+    private var readyWatchdogRetriesDone: Int = 0
     private var pendingSpeakDone: (() -> Unit)? = null
     private var pendingStartRunnable: Runnable? = null
     private var pendingRetryRunnable: Runnable? = null
     private var pendingMaxCapRunnable: Runnable? = null
+    private var pendingReadyWatchdogRunnable: Runnable? = null
     private var pendingDestroyRunnable: Runnable? = null
+    private var pendingTtsWatchdogRunnable: Runnable? = null
 
     // Cached single consistent female voices per session so persona never jumps randomly
-    private var lockedBanglaVoice: Voice? = null
-    private var lockedEnglishVoice: Voice? = null
-    private var lastVoiceInfo: ActiveVoiceInfo? = null
+    @Volatile private var lockedBanglaVoice: Voice? = null
+    @Volatile private var lockedEnglishVoice: Voice? = null
+    @Volatile private var lockedLocalBanglaVoice: Voice? = null
+    @Volatile private var lockedLocalEnglishVoice: Voice? = null
+    @Volatile private var appliedVoiceName: String = ""
+    @Volatile private var lastVoiceInfo: ActiveVoiceInfo? = null
     @Volatile private var ttsFemaleVoiceBlocked: Boolean = false
     @Volatile private var lastTtsErrorBn: String = ""
+    @Volatile private var lastDiagnosticSummary: String = ""
     @Volatile private var lastSpokenNormalized: String = ""
     @Volatile private var lastSpokenEnqueuedAtMs: Long = 0L
     @Volatile var ttsLastEnqueueLatencyMs: Long = -1L
         private set
+    @Volatile var ttsLastStartLatencyMs: Long = -1L
+        private set
+    @Volatile var lastEosToTtsStartMs: Long = -1L
+        private set
+    @Volatile private var lastTtsSpeakRequestedAtMs: Long = 0L
+    @Volatile private var lastSttLocaleUsed: String = ""
+    @Volatile private var lastSttOutcomeLabel: String = ""
+    @Volatile private var lastSttErrorLabel: String = "NONE"
+    @Volatile private var lastTtsStatusLabel: String = "UNMEASURED"
+    @Volatile private var lastWakeDetectedElapsedMs: Long = -1L
+    @Volatile private var lastPreRollCapturedMs: Long = -1L
+    @Volatile private var lastPreRollModeUsed: String = PreRollDeliveryMode.NONE.code
+    @Volatile private var lastWakeToHandoffMs: Long = -1L
+    @Volatile private var lastTtsVoiceNameUsed: String = ""
+    @Volatile private var lastTtsIsLocalUsed: Boolean? = null
     @Volatile var ttsLastEmotion: VoiceEmotion = VoiceEmotion.CASUAL
         private set
 
@@ -416,16 +464,74 @@ class VoiceController(
     var onStatusHintChanged: ((String) -> Unit)? = null
     var onBluetoothRouteChanged: ((BluetoothAudioRouteStatus) -> Unit)? = null
     var onTtsErrorChanged: ((String) -> Unit)? = null
+    var onDiagnosticChanged: ((String) -> Unit)? = null
+    var onTtsStartLatencyMs: ((Long, Long) -> Unit)? = null
+    var onColdStartSpeakStarted: (() -> Unit)? = null
+
+    fun hasPendingColdStartSpeak(): Boolean = pendingColdStartSpeak != null
 
     fun getLastTtsErrorBn(): String = lastTtsErrorBn
 
+    fun getLastDiagnosticSummary(): String = lastDiagnosticSummary
+
+    private fun reportDiagnostic(summary: String) {
+        lastDiagnosticSummary = summary
+        Log.i(VOICE_TAG, "DIAG: $summary")
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            onDiagnosticChanged?.invoke(summary)
+        } else {
+            mainHandler.post { onDiagnosticChanged?.invoke(summary) }
+        }
+    }
+
     fun getLastPipelineSummary(): VoicePipelineSummary = traceRecorder.summarize()
+    fun getTraceEntries(): List<VoiceTraceEntry> = traceRecorder.snapshot()
+    fun getMicOwnershipState(): MicOwnershipState = micOwnership.current()
+    fun getMicOwnershipLog(): String = micOwnership.formatTransitionLog()
+    fun getMicCurrentOwner(): String = micOwnership.currentOwner()
+    fun getMicPreviousOwner(): String = micOwnership.previousOwner()
+    fun getLastMicTransitionLine(): String = micOwnership.lastTransition()?.formatLogLine() ?: "UNMEASURED"
+    fun getLastSttLocale(): String = lastSttLocaleUsed
+    fun getLastSttError(): String = lastSttErrorLabel
+    fun getLastTtsStatus(): String = lastTtsStatusLabel
+    fun getLastWakeDetectedElapsedMs(): Long = lastWakeDetectedElapsedMs
+    fun getLastPreRollCapturedMs(): Long = lastPreRollCapturedMs
+    fun getLastPreRollModeUsed(): String = lastPreRollModeUsed
+    fun getLastWakeToHandoffMs(): Long = lastWakeToHandoffMs
+    fun recordActionOwnershipStart(actionType: String) {
+        micOwnership.tryTransition(MicOwnershipState.EXECUTING, "action_executor", reason = actionType)
+    }
+    fun recordActionOwnershipDone(actionType: String, ok: Boolean) {
+        if (!activeSpeaking && !activeListening) {
+            micOwnership.tryTransition(MicOwnershipState.IDLE, "action_executor", reason = "done:$actionType:$ok")
+        }
+    }
 
     fun markPipelineStage(stage: VoicePipelineStage, detail: String = "") {
         traceRecorder.markCurrent(stage, detail)
-        if (stage == VoicePipelineStage.ACTION_COMPLETED || stage == VoicePipelineStage.TTS_COMPLETED) {
+        if (stage == VoicePipelineStage.ACTION_COMPLETED ||
+            stage == VoicePipelineStage.ACTION_DONE ||
+            stage == VoicePipelineStage.VERIFICATION_DONE ||
+            stage == VoicePipelineStage.TTS_COMPLETED ||
+            stage == VoicePipelineStage.TTS_DONE
+        ) {
             Log.d(VOICE_TAG, traceRecorder.summarize().formatLogLine())
         }
+    }
+
+    private fun cancelReadyWatchdog() {
+        pendingReadyWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingReadyWatchdogRunnable = null
+    }
+
+    private fun cancelMaxCapWatchdog() {
+        pendingMaxCapRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingMaxCapRunnable = null
+    }
+
+    private fun cancelTtsWatchdog() {
+        pendingTtsWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingTtsWatchdogRunnable = null
     }
 
     private fun cancelScheduledMicRunnables() {
@@ -435,6 +541,7 @@ class VoiceController(
         pendingRetryRunnable = null
         pendingMaxCapRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingMaxCapRunnable = null
+        cancelReadyWatchdog()
         pendingDestroyRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingDestroyRunnable = null
     }
@@ -444,6 +551,16 @@ class VoiceController(
         bluetoothRouter.registerRouteMonitor { route ->
             if (!isReleased) {
                 onBluetoothRouteChanged?.invoke(route)
+                if (route.fallbackTriggered && activeSpeaking) {
+                    Log.w(VOICE_TAG, "Bluetooth route lost during active TTS; recovering cleanly")
+                    traceRecorder.markCurrent(
+                        VoicePipelineStage.TTS_DONE,
+                        detail = "bt_disconnect_recovery",
+                        owner = "tts",
+                        cancelReason = "bluetooth_disconnected",
+                    )
+                    stopSpeaking(reason = "bluetooth_disconnected")
+                }
             }
         }
     }
@@ -454,11 +571,35 @@ class VoiceController(
             tts = TextToSpeech(appContext) { status ->
                 ttsReady = (status == TextToSpeech.SUCCESS)
                 if (ttsReady) {
+                    try {
+                        tts?.setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_ASSISTANT)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                                .build()
+                        )
+                    } catch (_: Exception) {
+                    }
                     configureTtsListener()
                     lockSessionFemaleVoices()
                     applyConsistentFemaleVoice(preferBangla = true)
                     tts?.setSpeechRate(ttsSpeechRate)
                     tts?.setPitch(ttsPitch)
+                    // Flush 1 fresh pending reply queued during cold-start TTS init (<= 4s old)
+                    val deferred = pendingColdStartSpeak
+                    val reqMs = pendingColdStartRequestedAtMs
+                    pendingColdStartSpeak = null
+                    pendingColdStartRequestedAtMs = 0L
+                    if (deferred != null && !isReleased && !activeListening &&
+                        android.os.SystemClock.elapsedRealtime() - reqMs in 0L..4_000L
+                    ) {
+                        mainHandler.post {
+                            if (!isReleased && !activeListening) {
+                                onColdStartSpeakStarted?.invoke()
+                                deferred.invoke()
+                            }
+                        }
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -471,7 +612,22 @@ class VoiceController(
             override fun onStart(utteranceId: String?) {
                 val capturedToken = ttsGuard.acceptStart(utteranceId) ?: return
                 activeSpeaking = true
+                val nowElapsed = android.os.SystemClock.elapsedRealtime()
+                if (lastTtsSpeakRequestedAtMs > 0L && ttsLastStartLatencyMs < 0L) {
+                    ttsLastStartLatencyMs = (nowElapsed - lastTtsSpeakRequestedAtMs).coerceAtLeast(0L)
+                    lastEosToTtsStartMs = VoiceStopwatchSnapshot.computeEndToEndEosToTtsStartMs(
+                        eosAtElapsedMs = lastEosAtMs,
+                        ttsOnStartAtElapsedMs = nowElapsed,
+                    )
+                    reportDiagnostic("TTS: onStart=${ttsLastStartLatencyMs}ms e2tts=${lastEosToTtsStartMs}ms")
+                    val startMs = ttsLastStartLatencyMs
+                    val eosMs = lastEosToTtsStartMs
+                    mainHandler.post { onTtsStartLatencyMs?.invoke(startMs, eosMs) }
+                }
+                traceRecorder.markCurrent(VoicePipelineStage.TTS_START, utteranceId.orEmpty())
                 traceRecorder.markCurrent(VoicePipelineStage.TTS_STARTED, utteranceId.orEmpty())
+                lastTtsStatusLabel = "SPEAKING"
+                micOwnership.tryTransition(MicOwnershipState.TTS, "tts", reason = "on_start")
                 mainHandler.post {
                     if (isReleased || capturedToken != ttsGuard.currentToken() || activeListening) return@post
                     onSpeakingChanged?.invoke(true)
@@ -481,8 +637,12 @@ class VoiceController(
 
             override fun onDone(utteranceId: String?) {
                 val capturedToken = ttsGuard.acceptDone(utteranceId) ?: return
+                cancelTtsWatchdog()
                 activeSpeaking = false
                 abandonDuckFocus()
+                lastTtsStatusLabel = "OK"
+                micOwnership.forceReset("tts_done", reason = "on_done")
+                traceRecorder.markCurrent(VoicePipelineStage.TTS_DONE, utteranceId.orEmpty())
                 traceRecorder.markCurrent(VoicePipelineStage.TTS_COMPLETED, utteranceId.orEmpty())
                 Log.d(VOICE_TAG, traceRecorder.summarize().formatLogLine())
                 val cb = pendingSpeakDone
@@ -506,13 +666,25 @@ class VoiceController(
 
             private fun handleTtsError(utteranceId: String?) {
                 val capturedToken = ttsGuard.acceptError(utteranceId) ?: return
+                cancelTtsWatchdog()
                 activeSpeaking = false
                 abandonDuckFocus()
+                lastTtsStatusLabel = "ERROR"
+                micOwnership.forceReset("tts_error", reason = "on_error")
+                traceRecorder.markCurrent(
+                    VoicePipelineStage.TTS_DONE,
+                    detail = "error:$utteranceId",
+                    owner = "tts",
+                    errorCode = "TTS_ERROR",
+                )
+                val cb = pendingSpeakDone
                 pendingSpeakDone = null
                 mainHandler.post {
                     if (isReleased || capturedToken != ttsGuard.currentToken() || activeListening) return@post
                     onSpeakingChanged?.invoke(false)
                     onPhaseChanged?.invoke(VoicePhase.IDLE)
+                    // Always invoke completion callback on TTS error so Hands-Free Standby never deadlocks in PAUSED_FOR_TTS
+                    cb?.invoke()
                 }
             }
         })
@@ -578,6 +750,14 @@ class VoiceController(
         val enBest = VoicePersonaSelector.selectBestFemaleVoice(specList, preferBangla = false)
         lockedEnglishVoice = enBest?.let { (spec, _) -> specs.firstOrNull { it.second.name == spec.name }?.first }
 
+        // Keep local female fallbacks ready in case a network voice fails on slow/offline connections
+        val localSpecs = specList.filterNot { it.isNetwork }
+        val localBnBest = VoicePersonaSelector.selectBestFemaleVoice(localSpecs, preferBangla = true)
+        lockedLocalBanglaVoice = localBnBest?.let { (spec, _) -> specs.firstOrNull { it.second.name == spec.name }?.first }
+        val localEnBest = VoicePersonaSelector.selectBestFemaleVoice(localSpecs, preferBangla = false)
+        lockedLocalEnglishVoice = localEnBest?.let { (spec, _) -> specs.firstOrNull { it.second.name == spec.name }?.first }
+        appliedVoiceName = ""
+
         // Strict policy: if the TTS engine exposed voices and ALL of them were male/child/deep,
         // NEVER silently fall back to a male/child/deep voice!
         ttsFemaleVoiceBlocked = specList.isNotEmpty() && lockedBanglaVoice == null && lockedEnglishVoice == null
@@ -631,6 +811,68 @@ class VoiceController(
     }
 
     fun getActiveVoiceInfo(): ActiveVoiceInfo? = lastVoiceInfo
+
+    fun getInstalledTtsVoiceSpecs(): List<VoiceCandidateSpec> = try {
+        tts?.voices?.map { v ->
+            VoiceCandidateSpec(
+                name = v.name.orEmpty(),
+                localeTag = v.locale?.toLanguageTag().orEmpty(),
+                quality = v.quality,
+                isNetwork = v.isNetworkConnectionRequired,
+                features = v.features?.toSet().orEmpty(),
+            )
+        }.orEmpty()
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    fun getTtsVoiceInventory(): TtsVoiceInventorySummary = TtsVoiceInventorySummary.fromSpecs(
+        ttsReady = ttsReady,
+        specs = getInstalledTtsVoiceSpecs(),
+        activeVoice = lastVoiceInfo,
+        blockedReasonBn = if (ttsFemaleVoiceBlocked) lastTtsErrorBn else "",
+    )
+
+    fun rescanOrReinitTts() {
+        if (isReleased) return
+        if (ttsReady && tts != null) {
+            lockSessionFemaleVoices()
+            applyConsistentFemaleVoice(preferBangla = true)
+            reportDiagnostic("TTS: rescan voices=${getInstalledTtsVoiceSpecs().size}")
+        } else {
+            try { tts?.shutdown() } catch (_: Exception) {}
+            tts = null
+            ttsReady = false
+            initTtsEngine()
+            reportDiagnostic("TTS: reinit requested")
+        }
+    }
+
+    fun getStopwatchSnapshot(
+        commandLatency: CommandLatencySnapshot? = null,
+        aiModelUsed: String = "",
+        aiDiagnostic: String = "",
+    ): VoiceStopwatchSnapshot = VoiceStopwatchSnapshot(
+        startToReadyMs = lastStartToReadyMs,
+        readyToSpeechMs = lastReadyToSpeechMs,
+        eosToFinalMs = lastEosToFinalMs,
+        parseMs = commandLatency?.parseMs ?: -1L,
+        decisionMs = commandLatency?.decisionMs ?: -1L,
+        actionMs = commandLatency?.actionMs ?: -1L,
+        totalCommandMs = commandLatency?.totalMs ?: -1L,
+        ttsEnqueueMs = ttsLastEnqueueLatencyMs,
+        ttsEnqueueToStartMs = ttsLastStartLatencyMs,
+        eosToTtsStartMs = lastEosToTtsStartMs,
+        lastCommandPath = commandLatency?.path ?: "NONE",
+        lastSttLocale = lastSttLocaleUsed,
+        lastSttOutcome = lastSttOutcomeLabel,
+        lastTtsVoiceName = lastTtsVoiceNameUsed.ifBlank { lastVoiceInfo?.name.orEmpty() },
+        lastTtsIsLocal = lastTtsIsLocalUsed ?: lastVoiceInfo?.let { !it.isNetwork },
+        lastTtsEmotionLabel = ttsLastEmotion.labelBn,
+        lastAiModelUsed = aiModelUsed,
+        lastAiDiagnostic = aiDiagnostic,
+        chainTiming = traceRecorder.summarize().chain,
+    )
 
     fun setSpeechRate(rate: Float) {
         ttsSpeechRate = rate.coerceIn(0.65f, 1.4f)
@@ -735,29 +977,75 @@ class VoiceController(
         onRmsChanged: (Float) -> Unit = {},
         onFallbackToDialog: (() -> Unit)? = null,
         onFinalAlternatives: ((List<String>) -> Unit)? = null,
+        micHandoffDelayMs: Long = 0L,
+        wakeDetectedAtMs: Long = -1L,
+        preRollMs: Long = -1L,
+        preRollDeliveryMode: String = PreRollDeliveryMode.NONE.code,
     ) {
         // Collision guard: listening ALWAYS silences any ongoing TTS immediately,
-        // and only adds the 180ms speaker echo guard when TTS was genuinely speaking.
+        // and adds echo guard when TTS was speaking or hardware mic handoff delay when
+        // Hands-Free AudioRecord was just released.
         val wasSpeaking = activeSpeaking
-        if (wasSpeaking) stopSpeaking()
+        pendingColdStartSpeak = null
+        pendingColdStartRequestedAtMs = 0L
+        if (wasSpeaking) stopSpeaking(reason = "barge_in_for_stt", invokeCompletionCallback = false)
         cancelScheduledMicRunnables()
+        val nowElapsed = android.os.SystemClock.elapsedRealtime()
+        lastWakeDetectedElapsedMs = wakeDetectedAtMs
+        lastPreRollCapturedMs = preRollMs
+        lastPreRollModeUsed = preRollDeliveryMode
+        lastWakeToHandoffMs = if (wakeDetectedAtMs > 0L && nowElapsed >= wakeDetectedAtMs) {
+            nowElapsed - wakeDetectedAtMs
+        } else {
+            -1L
+        }
+        lastSttErrorLabel = "NONE"
+        micOwnership.forceReset("stt_begin", reason = if (wakeDetectedAtMs > 0L) "wake_handoff_start" else "manual_start")
+        if (wakeDetectedAtMs > 0L) {
+            micOwnership.tryTransition(MicOwnershipState.WAKE_DETECTED, "wake_service", reason = "energy_vad_candidate")
+            micOwnership.tryTransition(MicOwnershipState.STT_HANDOFF, "wake_handoff", reason = "handoff_${lastWakeToHandoffMs}ms")
+        }
+        micOwnership.tryTransition(MicOwnershipState.COMMAND_LISTENING, "stt", reason = "lang=$languageMode")
         val sessionId = sessionGuard.beginSession()
         transcriptStabilizer.reset()
         speechHasStarted = false
         firstPartialRecorded = false
         preSpeechRearmsUsed = 0
-        sessionStartedAtMs = android.os.SystemClock.elapsedRealtime()
-        traceRecorder.beginSession(sessionId, "lang=$languageMode wasSpeaking=$wasSpeaking")
-        val delayMs = if (wasSpeaking) timingConfig.speakerEchoGuardMs else 0L
+        busyRetryDone = false
+        audioRetryDone = false
+        serverRetryDone = false
+        bnEnNoMatchLocaleRetryDone = false
+        offlineFallbackDone = false
+        readyWatchdogRetriesDone = 0
+        lastReadyAtMs = 0L
+        lastSpeechStartAtMs = 0L
+        lastEosAtMs = 0L
+        lastStartToReadyMs = -1L
+        lastReadyToSpeechMs = -1L
+        lastEosToFinalMs = -1L
+        sessionStartedAtMs = nowElapsed
+        traceRecorder.beginSession(sessionId, "lang=$languageMode wasSpeaking=$wasSpeaking handoff=${micHandoffDelayMs}ms")
+        if (wakeDetectedAtMs > 0L) {
+            traceRecorder.mark(
+                sessionId,
+                VoicePipelineStage.WAKE_DETECTED,
+                "preRoll=${preRollMs}ms mode=$preRollDeliveryMode handoff=${lastWakeToHandoffMs}ms",
+                owner = "wake_service",
+            )
+        }
+        val delayMs = maxOf(
+            if (wasSpeaking) timingConfig.speakerEchoGuardMs else 0L,
+            micHandoffDelayMs.coerceIn(0L, 400L),
+        )
         val startTask = Runnable {
             pendingStartRunnable = null
             if (isReleased || !sessionGuard.isActive(sessionId)) return@Runnable
             localeAttemptIndex = 0
-            busyRetryDone = false
             startListeningInternal(
                 sessionId = sessionId,
                 languageMode = languageMode,
                 locales = localeFallbackChain(languageMode),
+                preferOfflineOverride = offlinePreferred,
                 onPartialResult = onPartialResult,
                 onFinalResult = onFinalResult,
                 onError = onError,
@@ -775,10 +1063,47 @@ class VoiceController(
         }
     }
 
+    private fun scheduleRetry(
+        sessionId: Long,
+        delayMs: Long,
+        languageMode: String,
+        locales: List<String>,
+        preferOfflineOverride: Boolean,
+        onPartialResult: (String) -> Unit,
+        onFinalResult: (String) -> Unit,
+        onError: (String) -> Unit,
+        onListeningChanged: (Boolean) -> Unit,
+        onRmsChanged: (Float) -> Unit,
+        onFallbackToDialog: (() -> Unit)?,
+        onFinalAlternatives: ((List<String>) -> Unit)?,
+    ) {
+        pendingRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        val retryTask = Runnable {
+            pendingRetryRunnable = null
+            if (isReleased || !sessionGuard.isActive(sessionId)) return@Runnable
+            startListeningInternal(
+                sessionId = sessionId,
+                languageMode = languageMode,
+                locales = locales,
+                preferOfflineOverride = preferOfflineOverride,
+                onPartialResult = onPartialResult,
+                onFinalResult = onFinalResult,
+                onError = onError,
+                onListeningChanged = onListeningChanged,
+                onRmsChanged = onRmsChanged,
+                onFallbackToDialog = onFallbackToDialog,
+                onFinalAlternatives = onFinalAlternatives,
+            )
+        }
+        pendingRetryRunnable = retryTask
+        mainHandler.postDelayed(retryTask, delayMs)
+    }
+
     private fun startListeningInternal(
         sessionId: Long,
         languageMode: String,
         locales: List<String>,
+        preferOfflineOverride: Boolean,
         onPartialResult: (String) -> Unit,
         onFinalResult: (String) -> Unit,
         onError: (String) -> Unit,
@@ -791,13 +1116,22 @@ class VoiceController(
 
         if (!isSpeechRecognitionAvailable()) {
             if (!sessionGuard.tryConsumeError(sessionId)) return
-            traceRecorder.mark(sessionId, VoicePipelineStage.ERROR, "recognition_unavailable")
+            traceRecorder.mark(
+                sessionId,
+                VoicePipelineStage.ERROR,
+                detail = "recognition_unavailable",
+                owner = "stt",
+                errorCode = "STT_UNAVAILABLE",
+            )
+            reportDiagnostic("STT: unavailable")
             if (onFallbackToDialog != null && canLaunchSpeechDialog()) {
                 activeListening = false
+                micOwnership.forceReset("stt_unavailable_dialog")
                 onListeningChanged(false)
                 onFallbackToDialog()
             } else {
                 activeListening = false
+                micOwnership.forceReset("stt_unavailable")
                 onListeningChanged(false)
                 onPhaseChanged?.invoke(VoicePhase.IDLE)
                 onError("এই ডিভাইসে ভয়েস রিকগনিশন সার্ভিস নেই। নিচে লিখে কমান্ড দিন অথবা Google Voice প্যাকেজ চালু করুন।")
@@ -805,32 +1139,91 @@ class VoiceController(
             return
         }
 
+        cancelReadyWatchdog()
+        val hadLiveRecognizer = speechRecognizer != null
         destroyRecognizerImmediate()
+        val sinceDestroyMs = if (lastRecognizerDestroyedAtMs > 0L) {
+            (android.os.SystemClock.elapsedRealtime() - lastRecognizerDestroyedAtMs).coerceAtLeast(0L)
+        } else {
+            RECOGNIZER_RECREATE_GAP_MS
+        }
+        val recreateWaitMs = if (hadLiveRecognizer || sinceDestroyMs < RECOGNIZER_RECREATE_GAP_MS) {
+            (RECOGNIZER_RECREATE_GAP_MS - sinceDestroyMs).coerceIn(0L, RECOGNIZER_RECREATE_GAP_MS)
+        } else {
+            0L
+        }
+        if (recreateWaitMs > 0L) {
+            scheduleRetry(
+                sessionId = sessionId,
+                delayMs = recreateWaitMs,
+                languageMode = languageMode,
+                locales = locales,
+                preferOfflineOverride = preferOfflineOverride,
+                onPartialResult = onPartialResult,
+                onFinalResult = onFinalResult,
+                onError = onError,
+                onListeningChanged = onListeningChanged,
+                onRmsChanged = onRmsChanged,
+                onFallbackToDialog = onFallbackToDialog,
+                onFinalAlternatives = onFinalAlternatives,
+            )
+            return
+        }
 
         val activeLocale = locales.getOrElse(localeAttemptIndex) { "en-US" }
         try {
-            bluetoothRouter.routeForVoiceSession()
+            val prevRouteSwitches = lastRouteSwitchCount
+            val btRoute = bluetoothRouter.routeForVoiceSession()
+            lastRouteSwitchCount = btRoute.routeSwitchCount
+            val btSettleDelayMs = if (btRoute.routedByApp && btRoute.routeSwitchCount != prevRouteSwitches) {
+                BT_ROUTE_SETTLE_DELAY_MS
+            } else {
+                0L
+            }
             val recognizer = SpeechRecognizer.createSpeechRecognizer(appContext)
             speechRecognizer = recognizer
             activeListening = true
-            traceRecorder.mark(sessionId, VoicePipelineStage.LISTENING_STARTED, "locale=$activeLocale rearm=$preSpeechRearmsUsed")
+            traceRecorder.mark(
+                sessionId,
+                VoicePipelineStage.MIC_START,
+                "locale=$activeLocale offline=$preferOfflineOverride rearm=$preSpeechRearmsUsed bt=${btRoute.mode.name}",
+            )
+            traceRecorder.mark(
+                sessionId,
+                VoicePipelineStage.LISTENING_STARTED,
+                "locale=$activeLocale offline=$preferOfflineOverride rearm=$preSpeechRearmsUsed bt=${btRoute.mode.name}",
+            )
+            reportDiagnostic("STT: $activeLocale start (off=$preferOfflineOverride bt=${btRoute.mode.name})")
             onListeningChanged(true)
             onPhaseChanged?.invoke(VoicePhase.LISTENING)
 
             recognizer.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) {
                     if (!sessionGuard.isActive(sessionId)) return
+                    cancelReadyWatchdog()
                     activeListening = true
+                    lastReadyAtMs = android.os.SystemClock.elapsedRealtime()
+                    lastStartToReadyMs = (lastReadyAtMs - sessionStartedAtMs).coerceAtLeast(0L)
+                    traceRecorder.mark(sessionId, VoicePipelineStage.STT_READY, activeLocale)
                     traceRecorder.mark(sessionId, VoicePipelineStage.READY_FOR_SPEECH, activeLocale)
+                    reportDiagnostic("STT: $activeLocale ready=${lastStartToReadyMs}ms")
                     onListeningChanged(true)
                     onPhaseChanged?.invoke(VoicePhase.LISTENING)
+                    onStatusHintChanged?.invoke("মাইক প্রস্তুত — বলুন...")
                 }
 
                 override fun onBeginningOfSpeech() {
                     if (!sessionGuard.isActive(sessionId)) return
+                    cancelReadyWatchdog()
                     speechHasStarted = true
                     activeListening = true
+                    lastSpeechStartAtMs = android.os.SystemClock.elapsedRealtime()
+                    if (lastReadyAtMs > 0L) {
+                        lastReadyToSpeechMs = (lastSpeechStartAtMs - lastReadyAtMs).coerceAtLeast(0L)
+                    }
+                    traceRecorder.mark(sessionId, VoicePipelineStage.FIRST_AUDIO, activeLocale)
                     traceRecorder.mark(sessionId, VoicePipelineStage.SPEECH_STARTED, activeLocale)
+                    reportDiagnostic("STT: $activeLocale speech r2s=${lastReadyToSpeechMs}ms")
                     onListeningChanged(true)
                     onPhaseChanged?.invoke(VoicePhase.LISTENING)
                 }
@@ -839,6 +1232,7 @@ class VoiceController(
                     if (!sessionGuard.isActive(sessionId)) return
                     val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
                     if (normalized > 0.35f && !speechHasStarted) {
+                        traceRecorder.mark(sessionId, VoicePipelineStage.FIRST_AUDIO, "rms=%.2f".format(normalized))
                         traceRecorder.mark(sessionId, VoicePipelineStage.AUDIO_RECEIVED, "rms=%.2f".format(normalized))
                     }
                     onRmsChanged(normalized)
@@ -848,27 +1242,32 @@ class VoiceController(
 
                 override fun onEndOfSpeech() {
                     if (!sessionGuard.isActive(sessionId)) return
+                    cancelReadyWatchdog()
+                    lastEosAtMs = android.os.SystemClock.elapsedRealtime()
                     traceRecorder.mark(sessionId, VoicePipelineStage.SILENCE_DETECTED)
                     traceRecorder.mark(sessionId, VoicePipelineStage.END_OF_SPEECH)
                     onRmsChanged(0f)
                     onPhaseChanged?.invoke(VoicePhase.RECOGNIZING)
                     onStatusHintChanged?.invoke("কথা বোঝা হচ্ছে...")
-                    // NEVER erase user's stabilized partial transcript with a placeholder string!
-                    if (!transcriptStabilizer.hasSpeech()) {
-                        onPartialResult("শুনছি... কথা বলুন")
-                    }
                 }
 
                 override fun onEvent(eventType: Int, params: Bundle?) = Unit
 
                 override fun onError(error: Int) {
                     if (isReleased || !sessionGuard.isActive(sessionId)) return
+                    cancelReadyWatchdog()
                     onRmsChanged(0f)
                     destroyRecognizerImmediate()
 
+                    val errName = errorCodeLabel(error)
+                    val elapsedMs = (android.os.SystemClock.elapsedRealtime() - sessionStartedAtMs).coerceAtLeast(0L)
+                    lastSttLocaleUsed = activeLocale
+                    lastSttOutcomeLabel = "ERR_$error($errName)"
+                    lastSttErrorLabel = "ERR_$error($errName)"
+                    reportDiagnostic("STT: $activeLocale err=$error($errName) t=${elapsedMs}ms")
+
                     // Pre-speech patience: if user paused 1-5s before starting to speak,
                     // silently re-arm listening so the mic does NOT die before they speak!
-                    val elapsedMs = (android.os.SystemClock.elapsedRealtime() - sessionStartedAtMs).coerceAtLeast(0L)
                     if (PreSpeechPatiencePolicy.shouldSilentlyRearm(
                             errorCode = error,
                             speechHasStarted = speechHasStarted,
@@ -881,59 +1280,118 @@ class VoiceController(
                         preSpeechRearmsUsed += 1
                         traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "error=$error elapsed=${elapsedMs}ms")
                         activeListening = true
-                        val rearmTask = Runnable {
-                            pendingRetryRunnable = null
-                            if (isReleased || !sessionGuard.isActive(sessionId)) return@Runnable
-                            startListeningInternal(
-                                sessionId, languageMode, locales, onPartialResult, onFinalResult,
-                                onError, onListeningChanged, onRmsChanged, onFallbackToDialog,
-                                onFinalAlternatives
-                            )
-                        }
-                        pendingRetryRunnable = rearmTask
-                        mainHandler.postDelayed(rearmTask, timingConfig.preSpeechRearmDelayMs)
+                        scheduleRetry(
+                            sessionId, maxOf(timingConfig.preSpeechRearmDelayMs, 180L), languageMode, locales,
+                            preferOfflineOverride, onPartialResult, onFinalResult, onError,
+                            onListeningChanged, onRmsChanged, onFallbackToDialog, onFinalAlternatives,
+                        )
+                        return
+                    }
+
+                    // If user enabled offline preference and their phone lacks the offline pack, retry online once!
+                    if (preferOfflineOverride && !offlineFallbackDone && error in setOf(
+                            SpeechRecognizer.ERROR_NO_MATCH,
+                            SpeechRecognizer.ERROR_NETWORK,
+                            SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
+                            12,
+                            13,
+                        )
+                    ) {
+                        offlineFallbackDone = true
+                        traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "online_fallback_after=$error")
+                        reportDiagnostic("STT: $activeLocale offline_pack_failed -> retry_online")
+                        activeListening = true
+                        scheduleRetry(
+                            sessionId, 200L, languageMode, locales,
+                            false, onPartialResult, onFinalResult, onError,
+                            onListeningChanged, onRmsChanged, onFallbackToDialog, onFinalAlternatives,
+                        )
+                        return
+                    }
+
+                    // One-shot retry for transient ERROR_AUDIO (mic release / OEM audio focus contention)
+                    if (error == SpeechRecognizer.ERROR_AUDIO && !audioRetryDone) {
+                        audioRetryDone = true
+                        traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "audio_retry")
+                        reportDiagnostic("STT: $activeLocale err=3(AUDIO) -> retry")
+                        activeListening = true
+                        scheduleRetry(
+                            sessionId, 320L, languageMode, locales,
+                            preferOfflineOverride, onPartialResult, onFinalResult, onError,
+                            onListeningChanged, onRmsChanged, onFallbackToDialog, onFinalAlternatives,
+                        )
+                        return
+                    }
+
+                    // One-shot retry for transient ERROR_RECOGNIZER_BUSY with real teardown gap (450ms)
+                    if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && !busyRetryDone) {
+                        busyRetryDone = true
+                        traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "busy_retry")
+                        reportDiagnostic("STT: $activeLocale err=8(BUSY) -> retry")
+                        activeListening = true
+                        scheduleRetry(
+                            sessionId, maxOf(timingConfig.busyRetryDelayMs, 450L), languageMode, locales,
+                            preferOfflineOverride, onPartialResult, onFinalResult, onError,
+                            onListeningChanged, onRmsChanged, onFallbackToDialog, onFinalAlternatives,
+                        )
+                        return
+                    }
+
+                    // One-shot retry for transient server disconnect/error before falling back to system dialog
+                    if ((error == SpeechRecognizer.ERROR_SERVER || error == 11) && !serverRetryDone) {
+                        serverRetryDone = true
+                        traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "server_retry_$error")
+                        reportDiagnostic("STT: $activeLocale err=$error($errName) -> retry")
+                        activeListening = true
+                        scheduleRetry(
+                            sessionId, 350L, languageMode, locales,
+                            false, onPartialResult, onFinalResult, onError,
+                            onListeningChanged, onRmsChanged, onFallbackToDialog, onFinalAlternatives,
+                        )
+                        return
+                    }
+
+                    // In mixed BN_EN mode, if speech occurred and bn-BD returned NO_MATCH, try next locale once
+                    val shouldRetryBnEnNoMatch = error == SpeechRecognizer.ERROR_NO_MATCH &&
+                        languageMode.equals("BN_EN", ignoreCase = true) &&
+                        speechHasStarted &&
+                        !bnEnNoMatchLocaleRetryDone &&
+                        !transcriptStabilizer.hasSpeech() &&
+                        localeAttemptIndex + 1 < locales.size
+                    if (shouldRetryBnEnNoMatch) {
+                        bnEnNoMatchLocaleRetryDone = true
+                        localeAttemptIndex++
+                        traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "bnen_nomatch_locale=${locales[localeAttemptIndex]}")
+                        reportDiagnostic("STT: NO_MATCH -> ${locales[localeAttemptIndex]}")
+                        activeListening = true
+                        scheduleRetry(
+                            sessionId, 200L, languageMode, locales,
+                            false, onPartialResult, onFinalResult, onError,
+                            onListeningChanged, onRmsChanged, onFallbackToDialog, onFinalAlternatives,
+                        )
+                        return
+                    }
+
+                    val shouldFallbackLocale = (error == 12 || error == 13 || error == SpeechRecognizer.ERROR_CLIENT ||
+                        error == SpeechRecognizer.ERROR_NETWORK) &&
+                        localeAttemptIndex + 1 < locales.size
+                    if (shouldFallbackLocale) {
+                        localeAttemptIndex++
+                        Log.i(VOICE_TAG, "Retrying voice recognition with fallback locale ${locales[localeAttemptIndex]}")
+                        traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "locale_fallback=${locales[localeAttemptIndex]}")
+                        reportDiagnostic("STT: fallback -> ${locales[localeAttemptIndex]}")
+                        activeListening = true
+                        scheduleRetry(
+                            sessionId, maxOf(timingConfig.localeRetryDelayMs, 200L), languageMode, locales,
+                            preferOfflineOverride, onPartialResult, onFinalResult, onError,
+                            onListeningChanged, onRmsChanged, onFallbackToDialog, onFinalAlternatives,
+                        )
                         return
                     }
 
                     activeListening = false
-
-                    val isLanguageError = error == 12 /* ERROR_LANGUAGE_NOT_SUPPORTED */ ||
-                        error == 13 /* ERROR_LANGUAGE_UNAVAILABLE */
-                    if (isLanguageError && localeAttemptIndex + 1 < locales.size) {
-                        localeAttemptIndex++
-                        Log.i(VOICE_TAG, "Retrying voice recognition with fallback locale ${locales[localeAttemptIndex]}")
-                        traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "locale_fallback=${locales[localeAttemptIndex]}")
-                        val retryTask = Runnable {
-                            pendingRetryRunnable = null
-                            if (isReleased || !sessionGuard.isActive(sessionId)) return@Runnable
-                            startListeningInternal(
-                                sessionId, languageMode, locales, onPartialResult, onFinalResult,
-                                onError, onListeningChanged, onRmsChanged, onFallbackToDialog,
-                                onFinalAlternatives
-                            )
-                        }
-                        pendingRetryRunnable = retryTask
-                        mainHandler.postDelayed(retryTask, timingConfig.localeRetryDelayMs)
-                        return
-                    }
-
-                    // One-shot retry for transient ERROR_RECOGNIZER_BUSY (rapid tap / prior teardown)
-                    if (error == SpeechRecognizer.ERROR_RECOGNIZER_BUSY && !busyRetryDone) {
-                        busyRetryDone = true
-                        traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "busy_retry")
-                        val busyTask = Runnable {
-                            pendingRetryRunnable = null
-                            if (isReleased || !sessionGuard.isActive(sessionId)) return@Runnable
-                            startListeningInternal(
-                                sessionId, languageMode, locales, onPartialResult, onFinalResult,
-                                onError, onListeningChanged, onRmsChanged, onFallbackToDialog,
-                                onFinalAlternatives
-                            )
-                        }
-                        pendingRetryRunnable = busyTask
-                        mainHandler.postDelayed(busyTask, timingConfig.busyRetryDelayMs)
-                        return
-                    }
+                    speechHasStarted = false
+                    cancelMaxCapWatchdog()
 
                     // Salvage stabilized partial transcript if recognizer timed out or returned NO_MATCH
                     val salvaged = transcriptStabilizer.bestTranscript().trim()
@@ -941,7 +1399,9 @@ class VoiceController(
                         salvaged.length >= 2
                     ) {
                         if (!sessionGuard.tryConsumeFinalResult(sessionId)) return
+                        micOwnership.tryTransition(MicOwnershipState.PROCESSING, "pipeline", reason = "salvaged_partial")
                         traceRecorder.mark(sessionId, VoicePipelineStage.FINAL_RECEIVED, "salvaged_len=${salvaged.length}")
+                        reportDiagnostic("STT: salvaged_partial len=${salvaged.length}")
                         transcriptStabilizer.reset()
                         onListeningChanged(false)
                         onPhaseChanged?.invoke(VoicePhase.PROCESSING)
@@ -951,10 +1411,18 @@ class VoiceController(
                     }
 
                     if (!sessionGuard.tryConsumeError(sessionId)) return
-                    traceRecorder.mark(sessionId, VoicePipelineStage.ERROR, "code=$error elapsed=${elapsedMs}ms")
+                    micOwnership.forceReset("stt_error", reason = errName)
+                    traceRecorder.mark(
+                        sessionId,
+                        VoicePipelineStage.ERROR,
+                        detail = "code=$error elapsed=${elapsedMs}ms",
+                        owner = "stt",
+                        errorCode = "ERR_$error($errName)",
+                    )
                     Log.w(VOICE_TAG, "Voice error: code=$error ${traceRecorder.summarize().formatLogLine()}")
 
                     val canTryDialog = onFallbackToDialog != null && canLaunchSpeechDialog() && error in setOf(
+                        SpeechRecognizer.ERROR_AUDIO,
                         SpeechRecognizer.ERROR_CLIENT,
                         SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
                         SpeechRecognizer.ERROR_SERVER,
@@ -963,6 +1431,7 @@ class VoiceController(
                         13,
                     )
                     if (canTryDialog) {
+                        reportDiagnostic("STT: $errName -> system_dialog")
                         onListeningChanged(false)
                         onFallbackToDialog()
                         return
@@ -975,6 +1444,7 @@ class VoiceController(
 
                 override fun onPartialResults(partialResults: Bundle?) {
                     if (!sessionGuard.isActive(sessionId)) return
+                    cancelReadyWatchdog()
                     val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val first = matches?.firstOrNull()?.trim().orEmpty()
                     if (first.isNotBlank() && !transcriptStabilizer.isStatusPlaceholder(first)) {
@@ -982,7 +1452,9 @@ class VoiceController(
                         val stabilized = transcriptStabilizer.onPartial(first)
                         if (!firstPartialRecorded) {
                             firstPartialRecorded = true
+                            traceRecorder.mark(sessionId, VoicePipelineStage.PARTIAL_RESULT, "len=${stabilized.length}")
                             traceRecorder.mark(sessionId, VoicePipelineStage.FIRST_PARTIAL, "len=${stabilized.length}")
+                            reportDiagnostic("STT: $activeLocale partial_ok len=${stabilized.length}")
                         } else {
                             traceRecorder.mark(sessionId, VoicePipelineStage.PARTIAL_UPDATED, "len=${stabilized.length}")
                         }
@@ -992,12 +1464,24 @@ class VoiceController(
 
                 override fun onResults(results: Bundle?) {
                     if (isReleased || !sessionGuard.tryConsumeFinalResult(sessionId)) return
+                    cancelReadyWatchdog()
+                    cancelMaxCapWatchdog()
                     activeListening = false
+                    speechHasStarted = false
+                    micOwnership.tryTransition(MicOwnershipState.PROCESSING, "pipeline")
                     onRmsChanged(0f)
                     val rawMatches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
                     val resolved = transcriptStabilizer.resolveFinalAlternatives(rawMatches)
                     transcriptStabilizer.reset()
+                    if (lastEosAtMs > 0L) {
+                        lastEosToFinalMs = (android.os.SystemClock.elapsedRealtime() - lastEosAtMs).coerceAtLeast(0L)
+                    }
+                    lastSttLocaleUsed = activeLocale
+                    lastSttOutcomeLabel = "OK(alts=${resolved.size})"
+                    lastSttErrorLabel = "NONE"
+                    traceRecorder.mark(sessionId, VoicePipelineStage.FINAL_RESULT, "alts=${resolved.size}")
                     traceRecorder.mark(sessionId, VoicePipelineStage.FINAL_RECEIVED, "alts=${resolved.size}")
+                    reportDiagnostic("STT: $activeLocale ok r=${lastStartToReadyMs}ms e2f=${lastEosToFinalMs}ms alts=${resolved.size}")
                     onListeningChanged(false)
                     onPhaseChanged?.invoke(VoicePhase.PROCESSING)
                     destroyRecognizerImmediate()
@@ -1005,12 +1489,26 @@ class VoiceController(
                         if (onFinalAlternatives != null) onFinalAlternatives(resolved)
                         else onFinalResult(resolved.first())
                     } else {
+                        micOwnership.forceReset("empty_final")
                         onPhaseChanged?.invoke(VoicePhase.IDLE)
                         onError("কোনো কথা শনাক্ত হয়নি — আবার চেষ্টা করুন।")
                     }
                 }
             })
 
+            // Balance pause tolerance vs responsiveness on real Google SpeechRecognizer:
+            // Honor explicit user-raised overrides, otherwise use 2.4s complete / 1.5s possibly-complete
+            // instead of 4.0s dead freeze after short deterministic commands.
+            val effectiveCompleteSilenceMs = if (dynamicPostSpeechPatienceMs > VoiceTimingConfig.DEFAULT_POST_SPEECH_PATIENCE_MS) {
+                dynamicPostSpeechPatienceMs
+            } else {
+                2_400L
+            }
+            val effectivePossiblyCompleteMs = if (dynamicContinuationSilenceMs > VoiceTimingConfig.DEFAULT_POSSIBLY_COMPLETE_MS) {
+                dynamicContinuationSilenceMs
+            } else {
+                1_500L
+            }
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, activeLocale)
@@ -1018,19 +1516,96 @@ class VoiceController(
                 putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
-                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, offlinePreferred)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, timingConfig.minListeningMillis)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, maxOf(timingConfig.completeSilenceMillis, dynamicPostSpeechPatienceMs))
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, dynamicContinuationSilenceMs)
+                putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, preferOfflineOverride)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, minOf(timingConfig.minListeningMillis, 1_200L))
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, effectiveCompleteSilenceMs)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, effectivePossiblyCompleteMs)
             }
-            recognizer.startListening(intent)
+            // Ready-for-speech hang watchdog: recover if Google/OEM SpeechService never fires onReadyForSpeech
+            val watchdogTask = Runnable {
+                if (isReleased || !sessionGuard.isActive(sessionId) || speechHasStarted) return@Runnable
+                destroyRecognizerImmediate()
+                if (readyWatchdogRetriesDone < 1) {
+                    readyWatchdogRetriesDone++
+                    traceRecorder.mark(sessionId, VoicePipelineStage.PRE_SPEECH_REARM, "ready_watchdog_retry")
+                    reportDiagnostic("STT: $activeLocale ready_timeout_${READY_WATCHDOG_MS}ms -> retry")
+                    activeListening = true
+                    scheduleRetry(
+                        sessionId, 300L, languageMode, locales,
+                        false, onPartialResult, onFinalResult, onError,
+                        onListeningChanged, onRmsChanged, onFallbackToDialog, onFinalAlternatives,
+                    )
+                } else if (sessionGuard.tryConsumeError(sessionId)) {
+                    cancelMaxCapWatchdog()
+                    activeListening = false
+                    speechHasStarted = false
+                    micOwnership.forceReset("ready_watchdog_exhausted")
+                    traceRecorder.mark(
+                        sessionId,
+                        VoicePipelineStage.ERROR,
+                        detail = "ready_watchdog_exhausted",
+                        owner = "stt",
+                        errorCode = "STT_READY_TIMEOUT",
+                    )
+                    reportDiagnostic("STT: $activeLocale ready_hang -> fallback")
+                    onListeningChanged(false)
+                    if (onFallbackToDialog != null && canLaunchSpeechDialog()) {
+                        onFallbackToDialog()
+                    } else {
+                        onPhaseChanged?.invoke(VoicePhase.IDLE)
+                        onError("ফোনের ভয়েস ইঞ্জিন সাড়া দেয়নি (${READY_WATCHDOG_MS / 1000L}s) — ভয়েস ডায়ালগ বা টাইপ ব্যবহার করুন।")
+                    }
+                }
+            }
+            if (btSettleDelayMs > 0L) {
+                reportDiagnostic("STT: BT route settle ${btSettleDelayMs}ms")
+                val settleTask = Runnable {
+                    pendingStartRunnable = null
+                    if (isReleased || !sessionGuard.isActive(sessionId) || speechRecognizer !== recognizer) return@Runnable
+                    try {
+                        recognizer.startListening(intent)
+                        pendingReadyWatchdogRunnable = watchdogTask
+                        mainHandler.postDelayed(watchdogTask, READY_WATCHDOG_MS)
+                    } catch (ex: Exception) {
+                        cancelMaxCapWatchdog()
+                        reportDiagnostic("STT: bt_start_err=${ex.javaClass.simpleName}")
+                        if (sessionGuard.tryConsumeError(sessionId)) {
+                            activeListening = false
+                            speechHasStarted = false
+                            micOwnership.forceReset("bt_start_error")
+                            destroyRecognizerImmediate()
+                            onListeningChanged(false)
+                            onPhaseChanged?.invoke(VoicePhase.IDLE)
+                            if (onFallbackToDialog != null && canLaunchSpeechDialog()) onFallbackToDialog()
+                            else onError("Bluetooth মাইক চালু করা যায়নি — আবার চেষ্টা করুন।")
+                        }
+                    }
+                }
+                pendingStartRunnable = settleTask
+                mainHandler.postDelayed(settleTask, btSettleDelayMs)
+            } else {
+                recognizer.startListening(intent)
+                pendingReadyWatchdogRunnable = watchdogTask
+                mainHandler.postDelayed(watchdogTask, READY_WATCHDOG_MS)
+            }
+
             // Hard bounded max-duration guard (60s) so recognizer can NEVER stay stuck open forever
             val maxCapTask = Runnable {
                 if (!isReleased && sessionGuard.isActive(sessionId)) {
-                    traceRecorder.mark(sessionId, VoicePipelineStage.ERROR, "max_duration_cap_${timingConfig.maxListeningMillis}ms")
+                    cancelReadyWatchdog()
+                    cancelMaxCapWatchdog()
+                    traceRecorder.mark(
+                        sessionId,
+                        VoicePipelineStage.ERROR,
+                        detail = "max_duration_cap_${timingConfig.maxListeningMillis}ms",
+                        owner = "stt",
+                        errorCode = "SPEECH_TIMEOUT_MAX_CAP",
+                    )
                     val salvaged = transcriptStabilizer.bestTranscript().trim()
                     if (salvaged.length >= 2 && sessionGuard.tryConsumeFinalResult(sessionId)) {
                         activeListening = false
+                        speechHasStarted = false
+                        micOwnership.tryTransition(MicOwnershipState.PROCESSING, "pipeline", reason = "max_cap_salvage")
                         destroyRecognizerImmediate()
                         onListeningChanged(false)
                         onPhaseChanged?.invoke(VoicePhase.PROCESSING)
@@ -1038,6 +1613,8 @@ class VoiceController(
                         else onFinalResult(salvaged)
                     } else if (sessionGuard.tryConsumeError(sessionId)) {
                         activeListening = false
+                        speechHasStarted = false
+                        micOwnership.forceReset("max_duration_cap")
                         destroyRecognizerImmediate()
                         onListeningChanged(false)
                         onPhaseChanged?.invoke(VoicePhase.IDLE)
@@ -1049,10 +1626,21 @@ class VoiceController(
             pendingMaxCapRunnable = maxCapTask
             mainHandler.postDelayed(maxCapTask, timingConfig.maxListeningMillis)
         } catch (e: Exception) {
+            cancelReadyWatchdog()
+            cancelMaxCapWatchdog()
             if (!sessionGuard.tryConsumeError(sessionId)) return
             activeListening = false
+            speechHasStarted = false
+            micOwnership.forceReset("stt_start_exception")
             destroyRecognizerImmediate()
-            traceRecorder.mark(sessionId, VoicePipelineStage.ERROR, "exception=${e.javaClass.simpleName}")
+            traceRecorder.mark(
+                sessionId,
+                VoicePipelineStage.ERROR,
+                detail = "exception=${e.javaClass.simpleName}",
+                owner = "stt",
+                errorCode = "STT_START_EXCEPTION:${e.javaClass.simpleName}",
+            )
+            reportDiagnostic("STT: exception=${e.javaClass.simpleName}")
             onListeningChanged(false)
             onPhaseChanged?.invoke(VoicePhase.IDLE)
             Log.e(VOICE_TAG, "Failed to start SpeechRecognizer", e)
@@ -1064,16 +1652,32 @@ class VoiceController(
         }
     }
 
+    private fun errorCodeLabel(error: Int): String = when (error) {
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "NET_TIMEOUT"
+        SpeechRecognizer.ERROR_NETWORK -> "NETWORK"
+        SpeechRecognizer.ERROR_AUDIO -> "AUDIO"
+        SpeechRecognizer.ERROR_SERVER -> "SERVER"
+        SpeechRecognizer.ERROR_CLIENT -> "CLIENT"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "SPEECH_TIMEOUT"
+        SpeechRecognizer.ERROR_NO_MATCH -> "NO_MATCH"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "BUSY"
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "NO_PERM"
+        11 -> "SERVER_DISCONNECTED"
+        12 -> "LANG_UNSUPPORTED"
+        13 -> "LANG_UNAVAILABLE"
+        else -> "CODE_$error"
+    }
+
     private fun mapErrorMessage(error: Int): String = when (error) {
-        SpeechRecognizer.ERROR_AUDIO -> "অডিও রেকর্ড করা যায়নি। অন্য কোনো অ্যাপ মাইক ব্যবহার করছে কি না দেখুন।"
+        SpeechRecognizer.ERROR_AUDIO -> "অডিও রেকর্ড করা যায়নি (কোড 3)। অন্য কোনো অ্যাপ মাইক ব্যবহার করছে কি না দেখুন।"
         SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT ->
-            "ইন্টারনেট সমস্যা — অফলাইন কমান্ড নিচে টাইপ করতে পারেন।"
-        SpeechRecognizer.ERROR_NO_MATCH -> "কথা স্পষ্ট বোঝা যায়নি — আরেকটু কাছে থেকে বলুন।"
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "কোনো শব্দ শোনা যায়নি — আবার ট্যাপ করে বলুন।"
+            "ইন্টারনেট সমস্যা (কোড $error) — অফলাইন কমান্ড নিচে টাইপ করতে পারেন।"
+        SpeechRecognizer.ERROR_NO_MATCH -> "কথা স্পষ্ট বোঝা যায়নি (কোড 7) — আরেকটু কাছে থেকে বলুন বা ভয়েস ডায়ালগ চেষ্টা করুন।"
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "কোনো শব্দ শোনা যায়নি (কোড 6) — আবার ট্যাপ করে বলুন।"
         SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "মাইক্রোফোন অনুমতি দিন (Settings → Permissions)।"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ভয়েস ইঞ্জিন ব্যস্ত — ১ সেকেন্ড পর আবার চেষ্টা করুন।"
-        SpeechRecognizer.ERROR_CLIENT -> "ভয়েস সেশন রিসেট হয়েছে — আবার ট্যাপ করুন।"
-        12, 13 -> "বাংলা ভয়েস প্যাক অনুপলব্ধ — English বা টেক্সট কমান্ড ব্যবহার করুন।"
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "ভয়েস ইঞ্জিন ব্যস্ত (কোড 8) — ১ সেকেন্ড পর আবার চেষ্টা করুন।"
+        SpeechRecognizer.ERROR_CLIENT -> "ভয়েস সেশন রিসেট হয়েছে (কোড 5) — আবার ট্যাপ করুন।"
+        12, 13 -> "বাংলা ভয়েস প্যাক অনুপলব্ধ (কোড $error) — English বা ভয়েস ডায়ালগ ব্যবহার করুন।"
         else -> "ভয়েস ইনপুট ব্যর্থ (কোড: $error)। নিচে টাইপ বা ডায়ালগ মোড ব্যবহার করুন।"
     }
 
@@ -1083,24 +1687,40 @@ class VoiceController(
         speechHasStarted = false
         cancelScheduledMicRunnables()
         transcriptStabilizer.reset()
-        bluetoothRouter.releaseVoiceRoute()
         traceRecorder.markCurrent(VoicePipelineStage.LISTENING_STOPPED)
-        val destroyTask = Runnable {
-            pendingDestroyRunnable = null
+        // Always destroy SpeechRecognizer BEFORE clearing Bluetooth SCO route so the last syllable
+        // isn't clipped and OEM stacks don't throw ERROR_AUDIO (3).
+        if (Looper.myLooper() == Looper.getMainLooper()) {
             destroyRecognizerImmediate()
-            if (!activeSpeaking) onPhaseChanged?.invoke(VoicePhase.IDLE)
+            bluetoothRouter.releaseVoiceRoute()
+            if (!activeSpeaking) {
+                micOwnership.forceReset("stop_listening")
+                onPhaseChanged?.invoke(VoicePhase.IDLE)
+            }
+        } else {
+            val destroyTask = Runnable {
+                pendingDestroyRunnable = null
+                destroyRecognizerImmediate()
+                bluetoothRouter.releaseVoiceRoute()
+                if (!activeSpeaking) {
+                    micOwnership.forceReset("stop_listening")
+                    onPhaseChanged?.invoke(VoicePhase.IDLE)
+                }
+            }
+            pendingDestroyRunnable = destroyTask
+            mainHandler.post(destroyTask)
         }
-        pendingDestroyRunnable = destroyTask
-        mainHandler.post(destroyTask)
     }
 
     private fun destroyRecognizerImmediate() {
+        val existing = speechRecognizer ?: return
         try {
-            speechRecognizer?.cancel()
-            speechRecognizer?.destroy()
+            existing.cancel()
+            existing.destroy()
         } catch (_: Exception) {
         } finally {
             speechRecognizer = null
+            lastRecognizerDestroyedAtMs = android.os.SystemClock.elapsedRealtime()
         }
     }
 
@@ -1128,10 +1748,16 @@ class VoiceController(
         if (!ttsReady) {
             lastTtsErrorBn = "এই ডিভাইসে TTS ইঞ্জিন এখনো প্রস্তুত বা উপলব্ধ নয় — উত্তরটি স্ক্রিনে দেখানো হচ্ছে।"
             mainHandler.post { onTtsErrorChanged?.invoke(lastTtsErrorBn) }
+            // Keep at most 1 cold-start reply for <= 4s so the very first answer isn't silently dropped
+            pendingColdStartRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+            pendingColdStartSpeak = {
+                speak(text, rateOverride, emotionOverride, actionTypeHint, isErrorHint, onDone)
+            }
             if (tts == null) initTtsEngine()
             return false
         }
         if (ttsFemaleVoiceBlocked) {
+            lastTtsStatusLabel = "BLOCKED_NO_FEMALE_VOICE"
             lastTtsErrorBn = "কোনো নারী/নিরাপদ কণ্ঠ পাওয়া যায়নি (male/child/deep ভয়েস ব্লক করা হয়েছে) — উত্তরটি স্ক্রিনে দেখানো হচ্ছে।"
             mainHandler.post { onTtsErrorChanged?.invoke(lastTtsErrorBn) }
             return false
@@ -1173,7 +1799,9 @@ class VoiceController(
             activeSpeaking = true
             requestDuckFocus()
             val hasBangla = polishedText.any { it in '\u0980'..'\u09FF' }
-            if (!applyConsistentFemaleVoice(preferBangla = hasBangla)) {
+            var usedLocalFallback = false
+            val initialVoice = resolveChosenFemaleVoice(preferBangla = hasBangla, forceLocalOnly = false)
+            if (!applyConsistentFemaleVoice(preferBangla = hasBangla, forceLocalOnly = false)) {
                 ttsGuard.cancelAll()
                 activeSpeaking = false
                 pendingSpeakDone = null
@@ -1184,6 +1812,9 @@ class VoiceController(
             }
             tts?.setSpeechRate(prosody.effectiveRate)
             tts?.setPitch(prosody.effectivePitch)
+            ttsLastStartLatencyMs = -1L
+            lastEosToTtsStartMs = -1L
+            lastTtsSpeakRequestedAtMs = android.os.SystemClock.elapsedRealtime()
             var failed = false
             chunks.forEachIndexed { idx, piece ->
                 val res = tts?.speak(
@@ -1194,19 +1825,65 @@ class VoiceController(
                 )
                 if (res == TextToSpeech.ERROR) failed = true
             }
+            // If a network voice failed (slow/offline data), immediately retry once with the local female voice
+            if (failed && initialVoice?.isNetworkConnectionRequired == true &&
+                resolveChosenFemaleVoice(preferBangla = hasBangla, forceLocalOnly = true) != null
+            ) {
+                if (applyConsistentFemaleVoice(preferBangla = hasBangla, forceLocalOnly = true)) {
+                    failed = false
+                    usedLocalFallback = true
+                    lastTtsSpeakRequestedAtMs = android.os.SystemClock.elapsedRealtime()
+                    chunks.forEachIndexed { idx, piece ->
+                        val res = tts?.speak(
+                            piece,
+                            if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD,
+                            null,
+                            ids[idx],
+                        )
+                        if (res == TextToSpeech.ERROR) failed = true
+                    }
+                }
+            }
             ttsLastEnqueueLatencyMs = (android.os.SystemClock.elapsedRealtime() - enqueueStartMs).coerceAtLeast(0L)
             if (failed && ttsGuard.currentToken() == capturedToken) {
+                cancelTtsWatchdog()
                 try { tts?.stop() } catch (_: Exception) {}
                 ttsGuard.cancelAll()
                 activeSpeaking = false
                 pendingSpeakDone = null
                 abandonDuckFocus()
+                lastTtsSpeakRequestedAtMs = 0L
+                reportDiagnostic("TTS: err enqueue=${ttsLastEnqueueLatencyMs}ms")
                 mainHandler.post {
                     onSpeakingChanged?.invoke(false)
                     if (!activeListening) onPhaseChanged?.invoke(VoicePhase.IDLE)
                 }
                 false
             } else {
+                val isLocalNow = usedLocalFallback || initialVoice?.isNetworkConnectionRequired != true
+                val activeUsed = resolveChosenFemaleVoice(preferBangla = hasBangla, forceLocalOnly = usedLocalFallback)
+                lastTtsVoiceNameUsed = activeUsed?.name.orEmpty()
+                lastTtsIsLocalUsed = isLocalNow
+                reportDiagnostic("TTS: ${if (usedLocalFallback) "local_fb" else "ok"} ${ttsLastEnqueueLatencyMs}ms emo=${emotion.labelBn} loc=$isLocalNow")
+                cancelTtsWatchdog()
+                val safetyMs = ((polishedText.length * 140L) + 8_000L).coerceIn(12_000L, 45_000L)
+                val ttsTimeoutTask = Runnable {
+                    if (!isReleased && activeSpeaking && ttsGuard.currentToken() == capturedToken) {
+                        reportDiagnostic("TTS: safety_timeout_${safetyMs}ms")
+                        try { tts?.stop() } catch (_: Exception) {}
+                        ttsGuard.cancelAll()
+                        activeSpeaking = false
+                        val cb = pendingSpeakDone
+                        pendingSpeakDone = null
+                        abandonDuckFocus()
+                        micOwnership.forceReset("tts_timeout", reason = "safety_timeout")
+                        onSpeakingChanged?.invoke(false)
+                        if (!activeListening) onPhaseChanged?.invoke(VoicePhase.IDLE)
+                        cb?.invoke()
+                    }
+                }
+                pendingTtsWatchdogRunnable = ttsTimeoutTask
+                mainHandler.postDelayed(ttsTimeoutTask, safetyMs)
                 true
             }
         } catch (e: Exception) {
@@ -1222,13 +1899,24 @@ class VoiceController(
     fun speakSlowEnglish(wordOrPhrase: String): Boolean =
         speak(wordOrPhrase, rateOverride = 0.78f)
 
-    private fun applyConsistentFemaleVoice(preferBangla: Boolean): Boolean {
+    private fun resolveChosenFemaleVoice(preferBangla: Boolean, forceLocalOnly: Boolean): Voice? =
+        if (forceLocalOnly) {
+            if (preferBangla) lockedLocalBanglaVoice ?: lockedLocalEnglishVoice
+            else lockedLocalEnglishVoice ?: lockedLocalBanglaVoice
+        } else {
+            if (preferBangla) lockedBanglaVoice ?: lockedEnglishVoice
+            else lockedEnglishVoice ?: lockedBanglaVoice
+        }
+
+    private fun applyConsistentFemaleVoice(preferBangla: Boolean, forceLocalOnly: Boolean = false): Boolean {
         val engine = tts ?: return false
         if (ttsFemaleVoiceBlocked) return false
-        val chosenVoice = if (preferBangla) lockedBanglaVoice ?: lockedEnglishVoice else lockedEnglishVoice ?: lockedBanglaVoice
+        val chosenVoice = resolveChosenFemaleVoice(preferBangla = preferBangla, forceLocalOnly = forceLocalOnly)
         if (chosenVoice != null) {
+            if (appliedVoiceName == chosenVoice.name) return true
             try {
                 engine.voice = chosenVoice
+                appliedVoiceName = chosenVoice.name.orEmpty()
                 return true
             } catch (_: Exception) {
             }
@@ -1254,11 +1942,28 @@ class VoiceController(
         return false
     }
 
-    fun stopSpeaking() {
+    fun stopSpeaking(
+        reason: String = "interrupted",
+        invokeCompletionCallback: Boolean = true,
+    ) {
+        cancelTtsWatchdog()
         ttsGuard.cancelAll()
+        val wasSpeaking = activeSpeaking
         activeSpeaking = false
+        val cb = pendingSpeakDone
         pendingSpeakDone = null
         abandonDuckFocus()
+        micOwnership.forceReset(owner = "tts_stopped", reason = reason)
+        if (wasSpeaking) {
+            lastTtsStatusLabel = "INTERRUPTED:$reason"
+            traceRecorder.markCurrent(
+                VoicePipelineStage.TTS_DONE,
+                detail = "stopped:$reason",
+                owner = "tts",
+                cancelReason = reason,
+            )
+            Log.d(VOICE_TAG, "MIC_OWNERSHIP: ${micOwnership.recentTransitions().lastOrNull()?.formatLogLine().orEmpty()}")
+        }
         try {
             tts?.stop()
         } catch (_: Exception) {
@@ -1266,12 +1971,15 @@ class VoiceController(
         mainHandler.post {
             onSpeakingChanged?.invoke(false)
             if (!activeListening) onPhaseChanged?.invoke(VoicePhase.IDLE)
+            // Only invoke completion callback for passive/recovery stops (never after explicit Cancel, Manual, or Dialog handoff)
+            if (invokeCompletionCallback && !isReleased && !activeListening) cb?.invoke()
         }
     }
 
     fun release() {
         isReleased = true
         sessionGuard.cancelActiveSession()
+        cancelTtsWatchdog()
         ttsGuard.cancelAll()
         cancelScheduledMicRunnables()
         mainHandler.removeCallbacksAndMessages(null)
@@ -1285,6 +1993,9 @@ class VoiceController(
         onStatusHintChanged = null
         onBluetoothRouteChanged = null
         onTtsErrorChanged = null
+        onDiagnosticChanged = null
+        onTtsStartLatencyMs = null
+        onColdStartSpeakStarted = null
         transcriptStabilizer.reset()
         bluetoothRouter.unregisterRouteMonitor()
         bluetoothRouter.releaseVoiceRoute()
@@ -1305,8 +2016,11 @@ class VoiceController(
     }
 
     companion object {
-        // Warm, refined, natural female voice persona defaults (never robotic/squeaky)
-        const val DEFAULT_FEMALE_PITCH = 1.03f
-        const val DEFAULT_FEMALE_RATE = 0.96f
+        // Warm, refined, lively natural female voice persona defaults (never robotic/slow/squeaky)
+        const val DEFAULT_FEMALE_PITCH = 1.05f
+        const val DEFAULT_FEMALE_RATE = 1.04f
+        const val READY_WATCHDOG_MS = 4_500L
+        const val RECOGNIZER_RECREATE_GAP_MS = 60L
+        const val BT_ROUTE_SETTLE_DELAY_MS = 180L
     }
 }

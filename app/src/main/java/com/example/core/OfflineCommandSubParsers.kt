@@ -15,6 +15,7 @@ object OfflineCommandSubParsers {
             listOf("tts setting", "voice pack setting", "টিটিএস সেটিং", "ভয়েস প্যাক সেটিং", "tts খোলো") to ("TTS" to "TTS / ভয়েস প্যাক সেটিংস"),
             listOf("screen timeout", "স্ক্রিন টাইমআউট", "display timeout") to ("DISPLAY" to "Screen Timeout / Display সেটিংস"),
             listOf("mobile network", "mobile data", "মোবাইল নেটওয়ার্ক", "মোবাইল ডেটা", "ইন্টারনেট সেটিং") to ("MOBILE_NETWORK" to "Mobile Network সেটিংস"),
+            listOf("ফোনের স্টোরেজ", "স্টোরেজ দেখাও", "স্টোরেজ খোলো", "storage দেখাও", "show storage", "check storage", "open storage", "storage খোলো") to ("STORAGE" to "Storage সেটিংস"),
             listOf("bluetooth open", "open bluetooth", "bluetooth kholo", "bluetooth chalu", "ব্লুটুথ খোলো", "ব্লুটুথ চালু", "ব্লুটুথ ওপেন") to ("BLUETOOTH" to "Bluetooth সেটিংস"),
             listOf("wifi open", "open wifi", "wifi kholo", "wi-fi open", "open wi-fi", "ওয়াইফাই খোলো", "ওয়াইফাই খোলো", "ওয়াইফাই চালু", "ওয়াইফাই চালু") to ("WIFI" to "Wi-Fi সেটিংস"),
         )
@@ -22,10 +23,41 @@ object OfflineCommandSubParsers {
             if (keys.any { it in lower }) return pair
         }
 
+        // Route natural ON/OFF/toggle/show/check phrases for connectivity & system controls to their Settings panel
+        // (Android 10+ forbids silent background Wi-Fi/BT/Hotspot/Mobile Data toggles).
+        val hasToggleVerb = listOf(
+            "চালু", "বন্ধ", "অফ", "অন", "খোলো", "খুলো", "ওপেন", "দেখাও", "চেক", "দাও", "দিন", "দে", "করে দাও", "করে দে",
+            "on", "off", "enable", "disable", "toggle", "turn on", "turn off", "open", "close", "show", "check",
+            "chalu", "bondho", "dekhao", "kholo", "open koro", "on koro", "off koro",
+        ).any { tok ->
+            if (tok in setOf("on", "off")) Regex("(?i)\\b$tok\\b").containsMatchIn(lower) else tok in lower
+        }
+        if (hasToggleVerb) {
+            when {
+                listOf("wifi", "wi-fi", "ওয়াইফাই", "ওয়াইফাই").any { it in lower } ->
+                    return "WIFI" to "Wi-Fi সেটিংস"
+                listOf("bluetooth", "ব্লুটুথ").any { it in lower } ->
+                    return "BLUETOOTH" to "Bluetooth সেটিংস"
+                listOf("hotspot", "হটস্পট").any { it in lower } ->
+                    return "HOTSPOT" to "Hotspot ও Network সেটিংস"
+                listOf("mobile data", "মোবাইল ডেটা", "মোবাইল ডাটা", "ডেটা", "ডাটা").any { it in lower } &&
+                    listOf("ডিলিট", "মুছে", "wipe", "delete", "clear").none { it in lower } ->
+                    return "MOBILE_NETWORK" to "Mobile Network সেটিংস"
+                listOf("airplane", "flight", "এয়ারপ্লেন", "ফ্লাইট").any { it in lower } ->
+                    return "AIRPLANE" to "Airplane Mode সেটিংস"
+                listOf("storage", "স্টোরেজ").any { it in lower } &&
+                    listOf("ডিলিট", "মুছে", "wipe", "delete", "clear").none { it in lower } ->
+                    return "STORAGE" to "Storage সেটিংস"
+                listOf("location", "লোকেশন", "gps").any { it in lower } ->
+                    return "LOCATION" to "Location সেটিংস"
+            }
+        }
+
         if (!hasSettingsWord) return null
         return when {
             listOf("wifi", "wi-fi", "ওয়াইফাই", "ওয়াইফাই").any { it in lower } -> "WIFI" to "Wi-Fi সেটিংস"
             listOf("bluetooth", "ব্লুটুথ").any { it in lower } -> "BLUETOOTH" to "Bluetooth সেটিংস"
+            listOf("hotspot", "হটস্পট", "tethering").any { it in lower } -> "HOTSPOT" to "Hotspot ও Network সেটিংস"
             listOf("mobile network", "cellular", "sim", "মোবাইল নেটওয়ার্ক", "সিম", "নেটওয়ার্ক").any { it in lower } -> "MOBILE_NETWORK" to "Mobile Network সেটিংস"
             listOf("airplane", "flight", "এয়ারপ্লেন", "ফ্লাইট").any { it in lower } -> "AIRPLANE" to "Airplane Mode সেটিংস"
             listOf("brightness", "ব্রাইটনেস").any { it in lower } -> "BRIGHTNESS" to "Brightness / Display সেটিংস"
@@ -92,28 +124,34 @@ object OfflineCommandSubParsers {
         return when {
             listOf("unmute", "আনমিউট", "আওয়াজ চালু", "সাউন্ড চালু").any { it in volNorm } ->
                 "UNMUTE" to "মিডিয়া সাউন্ড আনমিউট করা হচ্ছে।"
-            listOf("volume up", "increase volume", "ভলিউম বাড়া", "ভলিউম বাড়া", "volume বাড়া", "volume বাড়া", "sound বাড়া", "sound বাড়া", "আওয়াজ বাড়া", "আওয়াজ বাড়া", "সাউন্ড বাড়া", "সাউন্ড বাড়া", "volume barano", "volume barao", "volume baraw", "sound barao", "sound baraw", "awaj barao").any { it in volNorm } ->
+            listOf(
+                "volume up", "increase volume", "increase the volume", "raise volume", "raise the volume", "turn up volume", "turn up the volume", "turn the volume up", "louder",
+                "ভলিউম বাড়া", "ভলিউম বাড়া", "volume বাড়া", "volume বাড়া", "sound বাড়া", "sound বাড়া", "আওয়াজ বাড়া", "আওয়াজ বাড়া", "সাউন্ড বাড়া", "সাউন্ড বাড়া", "volume barano", "volume barao", "volume baraw", "sound barao", "sound barhao", "sound baraw", "awaj barao",
+            ).any { it in volNorm } ->
                 "VOLUME_UP" to "ভলিউম বাড়ানো হচ্ছে।"
-            listOf("volume down", "decrease volume", "ভলিউম কমা", "volume কমা", "sound কমা", "আওয়াজ কমা", "আওয়াজ কমা", "সাউন্ড কমা", "volume komao", "volume komaw", "sound komao", "sound komaw", "awaj komao").any { it in volNorm } ->
+            listOf(
+                "volume down", "decrease volume", "decrease the volume", "lower volume", "lower the volume", "reduce volume", "reduce the volume", "turn down volume", "turn down the volume", "turn the volume down", "quieter",
+                "ভলিউম কমা", "volume কমা", "sound কমা", "আওয়াজ কমা", "আওয়াজ কমা", "সাউন্ড কমা", "volume komao", "volume komaw", "sound komao", "sound komaw", "awaj komao",
+            ).any { it in volNorm } ->
                 "VOLUME_DOWN" to "ভলিউম কমানো হচ্ছে।"
             listOf("mute", "মিউট", "চুপ করো", "সাউন্ড বন্ধ").any { it in volNorm } ->
                 "MUTE" to "মিডিয়া সাউন্ড মিউট করা হচ্ছে।"
             listOf("fast forward", "সামনে টানো", "এগিয়ে দাও", "স্কিপ ফরওয়ার্ড").any { it in lower } ->
-                "FAST_FORWARD" to "মিডিয়া ফাস্ট ফরওয়ার্ড সিগন্যাল পাঠানো হচ্ছে।"
+                "FAST_FORWARD" to "মিডিয়া সামনে এগিয়ে নিচ্ছি।"
             listOf("rewind", "পিছনে টানো", "পিছিয়ে দাও").any { it in lower } ->
-                "REWIND" to "মিডিয়া রিওয়াইন্ড সিগন্যাল পাঠানো হচ্ছে।"
+                "REWIND" to "মিডিয়া একটু পিছনে নিচ্ছি।"
             listOf("stop music", "stop song", "stop media", "গান পুরোপুরি বন্ধ", "মিডিয়া থামাও").any { it in lower } ->
-                "STOP" to "মিডিয়া স্টপ সিগন্যাল পাঠানো হচ্ছে।"
+                "STOP" to "মিডিয়া বন্ধ করছি।"
             listOf("pause music", "pause song", "pause video", "pause", "গান থামা", "গানটা থামা", "ভিডিও থামা", "ভিডিও পজ", "মিউজিক থামা", "গান বন্ধ", "গানটা বন্ধ", "থামাও", "পজ করো").any { it in lower } ->
-                "PAUSE" to "মিডিয়া পজ সিগন্যাল পাঠানো হচ্ছে।"
+                "PAUSE" to "গান/মিডিয়া থামাচ্ছি।"
             listOf("resume music", "resume song", "resume", "আবার চালা", "রিজিউম করো").any { it in lower } ->
-                "RESUME" to "মিডিয়া রিজিউম সিগন্যাল পাঠানো হচ্ছে।"
+                "RESUME" to "মিডিয়া আবার চালাচ্ছি।"
             listOf("play music", "play song", "গান চালা", "গানটা চালা", "গান প্লে", "মিউজিক চালা", "মিউজিক প্লে", "ভিডিও চালা", "ভিডিও প্লে", "প্লে করো", "play করো", "play koro").any { it in lower } || lower == "play" || lower == "প্লে" ->
-                "PLAY" to "মিডিয়া প্লে সিগন্যাল পাঠানো হচ্ছে।"
-            listOf("next song", "next track", "next video", "পরের গান", "নেক্সট গান", "পরবর্তী গান").any { it in lower } ->
-                "NEXT" to "পরবর্তী ট্র্যাক সিগন্যাল পাঠানো হচ্ছে।"
-            listOf("previous song", "prev song", "previous track", "আগের গান", "পূর্ববর্তী গান").any { it in lower } ->
-                "PREVIOUS" to "আগের ট্র্যাক সিগন্যাল পাঠানো হচ্ছে।"
+                "PLAY" to "মিডিয়া চালাচ্ছি।"
+            listOf("next song", "next track", "next video", "skip song", "skip track", "পরের গান", "নেক্সট গান", "পরবর্তী গান", "পরের ট্র্যাক").any { it in lower } ->
+                "NEXT" to "পরের গান চালাচ্ছি।"
+            listOf("previous song", "prev song", "previous track", "prev track", "আগের গান", "পূর্ববর্তী গান", "আগের ট্র্যাক").any { it in lower } ->
+                "PREVIOUS" to "আগের গান চালাচ্ছি।"
             else -> null
         }
     }
@@ -313,12 +351,28 @@ object OfflineCommandSubParsers {
         // SMS / Message / Text compose / draft (supports Bangla/Banglish natural verbs like "তৈরি কর", "দাও", "দে")
         val mentionsMessage = listOf("মেসেজ", "ম্যাসেজ", "message", "sms", "এসএমএস", "text", "টেক্সট").any { it in lower }
         if (mentionsMessage) {
-            val smsVerbMatch = listOf(
+            val enPrefixParts = Regex("^(?:sms|message|text)\\s+([^\\s,:]+)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleaned)
+            val smsVerbMatch = enPrefixParts != null || listOf(
                 "লিখো", "লিখে", "লিখ", "পাঠাও", "পাঠা", "send", "draft", "ড্রাফট", "compose",
-                "তৈরি কর", "তৈরি করো", "বানাও", "বানিয়ে", "তৈরী", "দাও", "দিন", "দে",
+                "তৈরি কর", "তৈরি করো", "বানাও", "বানিয়ে", "তৈরী", "দাও", "দিন", "দে", "dao", "din", "pathao", "likho",
             ).any { it in lower }
             if (smsVerbMatch) {
-                val recipientAndBody = extractSmsParts(cleaned)
+                val recipientAndBody = if (enPrefixParts != null) {
+                    val rec = enPrefixParts.groupValues[1].trim()
+                    if (rec.lowercase() in setOf("to", "for", "a", "an", "the", "da", "dao", "লিখো", "পাঠাও", "দাও")) {
+                        extractSmsParts(cleaned)
+                    } else {
+                        rec to enPrefixParts.groupValues[2].trim()
+                    }
+                } else {
+                    extractSmsParts(cleaned)
+                }
+                if (recipientAndBody.first.isNotBlank() && ContactResolver.isAmbiguousPronoun(recipientAndBody.first)) {
+                    return null
+                }
+                if (recipientAndBody.first.isBlank() && lower in setOf("মেসেজ দাও", "ম্যাসেজ দাও", "sms দাও", "এসএমএস দাও", "message dao", "send message", "send sms")) {
+                    return null
+                }
                 return ParsedOfflineCommand(
                     actionType = "SMS",
                     normalizedIntent = "DRAFT_SMS",
@@ -331,12 +385,32 @@ object OfflineCommandSubParsers {
                 )
             }
         }
+        val tellSomeoneMatch = Regex("^(.+?)(?:কে|রে|\\s+ke|\\s+re)\\s+(?:বলো|বলে\\s+দাও|বলে\\s+দে|জানাও|জানিয়ে\\s+দাও|bolo|bole\\s+dao)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleaned)
+        if (tellSomeoneMatch != null) {
+            val rec = tellSomeoneMatch.groupValues[1].trim()
+            val body = tellSomeoneMatch.groupValues[2].trim()
+            if (rec.isNotBlank() && body.isNotBlank() &&
+                rec.lowercase() !in setOf("আমাকে", "আমায়", "shubho", "শুভ", "shuvo") &&
+                !ContactResolver.isAmbiguousPronoun(rec)
+            ) {
+                return ParsedOfflineCommand(
+                    actionType = "SMS",
+                    normalizedIntent = "DRAFT_SMS",
+                    targetValue = rec,
+                    payloadText = body,
+                    summaryBn = "মেসেজ খসড়া প্রস্তুত করা হয়েছে ($rec) — অনুমোদন ছাড়া পাঠানো হবে না।",
+                    summaryEn = "Message draft prepared for review before sending.",
+                    riskLevel = RiskLevel.MEDIUM,
+                    steps = listOf("প্রাপক ও লেখা শনাক্ত", "খসড়া তৈরি", "Preview → Edit → Confirm"),
+                )
+            }
+        }
         return null
     }
 
-    private fun extractSmsParts(cleaned: String): Pair<String, String> {
+    internal fun extractSmsParts(cleaned: String): Pair<String, String> {
         val mBn = Regex(
-            "^(.+?)(?:কে|রে)\\s+(?:একটা\\s+|একটি\\s+|এই\\s+)?(?:মেসেজ|ম্যাসেজ|টেক্সট|এসএমএস|message|text|sms)\\s*(?:লিখো|লিখে\\s+দাও|তৈরি\\s+কর|তৈরি\\s+করো|পাঠাও|দাও|দিন|দে|send\\s+করো)?\\s*(?:যে|বলে)?\\s*(.*)$",
+            "^(.+?)(?:কে|রে|\\s+ke|\\s+re)\\s+(?:একটা\\s+|একটি\\s+|এই\\s+|ekta\\s+)?(?:মেসেজ|ম্যাসেজ|টেক্সট|এসএমএস|message|text|sms)\\s*(?:লিখো|লিখে\\s+দাও|তৈরি\\s+কর|তৈরি\\s+করো|পাঠাও|দাও|দিন|দে|send\\s+করো|dao|din|de|pathao|likho)?\\s*(?:যে|বলে|je|bole)?\\s*(.*)$",
             RegexOption.IGNORE_CASE,
         ).find(cleaned)
         if (mBn != null) {
@@ -345,6 +419,10 @@ object OfflineCommandSubParsers {
         val mEn = Regex("^(?:send|write|draft|prepare|create)\\s+(?:an?\\s+)?(?:sms|message|text)\\s+(?:to|for)\\s+([^,:]+)[,:]?\\s*(?:saying|that)?\\s*(.*)$", RegexOption.IGNORE_CASE).find(cleaned)
         if (mEn != null) {
             return mEn.groupValues[1].trim() to mEn.groupValues[2].trim()
+        }
+        val mEnPrefix = Regex("^(?:sms|message|text)\\s+([^\\s,:]+)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleaned)
+        if (mEnPrefix != null) {
+            return mEnPrefix.groupValues[1].trim() to mEnPrefix.groupValues[2].trim()
         }
         return "" to cleaned
     }
@@ -378,6 +456,14 @@ object OfflineCommandSubParsers {
             }
         }
 
+        // Never hijack local phone/contact lookups ("আমার ফোনে রহিমকে খুঁজে দাও") into Google Web Search
+        val hasExplicitWebChannel = listOf("google", "গুগল", "গুগলে", "youtube", "ইউটিউব", "ইউটিউবে", "ম্যাপ", "maps").any { it in lower }
+        if (!hasExplicitWebChannel &&
+            listOf("আমার ফোনে", "ফোনে ", "কন্টাক্টে", "কন্টাক্ট লিস্টে", "in my phone", "on my phone", "in contacts").any { it in lower }
+        ) {
+            return null
+        }
+
         // Explicit Google / Web search ("Google-এ এই বিষয়টা Search করো", "google cricket score", "ঢাকার আবহাওয়া খুঁজো")
         val webPatterns = listOf(
             Regex("^(?:google|গুগল|গুগলে)(?:[-\\s]+এ)?\\s+$searchPrefixGroup\\s+(.+)$", RegexOption.IGNORE_CASE),
@@ -398,7 +484,15 @@ object OfflineCommandSubParsers {
                 )
                 if (looksLikeGoogleAppLaunch) continue
                 val q = stripSearchNoise(rawGroup)
-                if (q.isNotBlank() && q.length <= 120) return "WEB" to q
+                val qLower = q.lowercase()
+                val blockedSearchTargets = setOf(
+                    "এটা", "এইটা", "ওটা", "ওইটা", "সেটা", "এটি", "ওটি",
+                    "eta", "eita", "ota", "oita", "seta", "it", "this", "that",
+                    "কন্টাক্ট", "কনট্যাক্ট", "contact", "contacts", "নম্বর", "নাম্বার", "number",
+                )
+                if (q.isNotBlank() && q.length <= 120 && qLower !in blockedSearchTargets) {
+                    return "WEB" to q
+                }
             }
         }
         return null
@@ -408,6 +502,7 @@ object OfflineCommandSubParsers {
         .trim()
         .replace(Regex("^(?:google|গুগল|গুগলে|youtube|ইউটিউব|ইউটিউবে|web|ওয়েবে|ম্যাপ|ম্যাপে)[-\\s]+(?:এ\\s+)?", RegexOption.IGNORE_CASE), "")
         .replace(Regex("\\s+(?:সার্চ করো|সার্চ|খোঁজো|খুঁজো|খুঁজে দাও|search করো|search koro|search)$", RegexOption.IGNORE_CASE), "")
-        .replace(Regex("^(?:এই\\s+বিষয়টা|এই\\s+বিষয়টি|বিষয়টা|জন্য|for)\\s+", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("^(?:আমার\\s+জন্য|amar\\s+jonno|এই\\s+বিষয়টা|এই\\s+বিষয়টি|বিষয়টা|জন্য|for\\s+me|for)\\s+", RegexOption.IGNORE_CASE), "")
+        .replace(Regex("\\s+(?:for\\s+me|আমার\\s+জন্য|amar\\s+jonno)$", RegexOption.IGNORE_CASE), "")
         .trim(' ', ',', ':', '-', '।', '?')
 }

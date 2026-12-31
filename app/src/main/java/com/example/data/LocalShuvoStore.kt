@@ -8,6 +8,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.Executors
 
 /**
  * Fast, private, on-device persistence store used when Google Sign-In is disabled.
@@ -16,6 +17,17 @@ import java.util.UUID
  */
 class LocalShuvoStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    // Single-threaded FIFO executor keeps command history JSON serialization off the voice critical path
+    // while strictly preserving write ordering and isolating persistence errors from command execution.
+    private val historyWriteExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "shuvo-history-writer").apply { isDaemon = true }
+    }
+    private val logsWriteVersion = java.util.concurrent.atomic.AtomicLong(0L)
+
+    /** Waits for any queued async command-history writes to finish (for shutdown/tests). */
+    internal fun flushPendingHistoryWrites() {
+        runCatching { historyWriteExecutor.submit {}.get() }
+    }
 
     private val _profile = MutableStateFlow(loadProfile())
     private val _commandLogs = MutableStateFlow(loadCommandLogs())
@@ -130,15 +142,21 @@ class LocalShuvoStore(context: Context) {
         val safeRaw = com.example.core.PrivacyRedactor.redact(log.rawCommand)
         val safeSummary = com.example.core.PrivacyRedactor.redact(log.aiSummary)
         val safeTarget = com.example.core.PrivacyRedactor.redact(log.targetValue)
-        if (safeRaw != log.rawCommand || safeSummary != log.aiSummary || safeTarget != log.targetValue) {
+        val safeResponse = com.example.core.PrivacyRedactor.redact(log.responseText)
+        if (safeRaw != log.rawCommand || safeSummary != log.aiSummary || safeTarget != log.targetValue || safeResponse != log.responseText) {
             recordRedactedSecret()
         }
+        val normalizedSource = if (log.inputSource.equals("VOICE", ignoreCase = true)) "VOICE" else "TYPED"
+        val ts = if (log.timestampMs > 0L) log.timestampMs else System.currentTimeMillis()
         val item = log.copy(
             id = id,
             userId = LOCAL_UID,
             rawCommand = safeRaw,
             aiSummary = safeSummary,
             targetValue = safeTarget,
+            inputSource = normalizedSource,
+            responseText = safeResponse,
+            timestampMs = ts,
             createdAt = Timestamp.now(),
             updatedAt = Timestamp.now(),
         )
@@ -148,12 +166,24 @@ class LocalShuvoStore(context: Context) {
         return Result.success(id)
     }
 
-    fun updateCommandStatus(logId: String, status: String, summary: String? = null): Result<Unit> {
+    fun updateCommandStatus(
+        logId: String,
+        status: String,
+        summary: String? = null,
+        responseText: String? = null,
+    ): Result<Unit> {
         val safeSummary = summary?.let { com.example.core.PrivacyRedactor.redact(it) }
-        if (summary != null && safeSummary != summary) recordRedactedSecret()
+        val safeResponse = responseText?.let { com.example.core.PrivacyRedactor.redact(it) }
+        if ((summary != null && safeSummary != summary) || (responseText != null && safeResponse != responseText)) {
+            recordRedactedSecret()
+        }
         val next = _commandLogs.value.map {
-            if (it.id == logId) it.copy(status = status, aiSummary = safeSummary ?: it.aiSummary, updatedAt = Timestamp.now())
-            else it
+            if (it.id == logId) it.copy(
+                status = status,
+                aiSummary = safeSummary ?: it.aiSummary,
+                responseText = safeResponse ?: it.responseText,
+                updatedAt = Timestamp.now(),
+            ) else it
         }
         _commandLogs.value = next
         saveCommandLogs(next)
@@ -462,17 +492,19 @@ class LocalShuvoStore(context: Context) {
     }
 
     // #32 Privacy Report Telemetry
-    fun recordLocalAction() {
+    private val telemetryLock = Any()
+
+    fun recordLocalAction() = synchronized(telemetryLock) {
         val cur = _privacyTelemetry.value
         updateTelemetry(cur.copy(localActionsCount = cur.localActionsCount + 1, lastUpdatedMs = System.currentTimeMillis()))
     }
 
-    fun recordCloudRequest() {
+    fun recordCloudRequest() = synchronized(telemetryLock) {
         val cur = _privacyTelemetry.value
         updateTelemetry(cur.copy(cloudRequestsCount = cur.cloudRequestsCount + 1, lastUpdatedMs = System.currentTimeMillis()))
     }
 
-    fun recordRedactedSecret() {
+    fun recordRedactedSecret() = synchronized(telemetryLock) {
         val cur = _privacyTelemetry.value
         updateTelemetry(cur.copy(redactedSecretsCount = cur.redactedSecretsCount + 1, lastUpdatedMs = System.currentTimeMillis()))
     }
@@ -488,9 +520,28 @@ class LocalShuvoStore(context: Context) {
         prefs.edit().putString(KEY_TELEMETRY, o.toString()).apply()
     }
 
+    fun deleteCommandLog(id: String): Result<Unit> {
+        val next = _commandLogs.value.filterNot { it.id == id }
+        _commandLogs.value = next
+        saveCommandLogs(next)
+        return Result.success(Unit)
+    }
+
+    fun deleteSecurityAlert(id: String): Result<Unit> {
+        val next = _securityAlerts.value.filterNot { it.id == id }
+        _securityAlerts.value = next
+        saveSecurityAlerts(next)
+        return Result.success(Unit)
+    }
+
     fun clearCommandHistoryOnly() {
         _commandLogs.value = emptyList()
         saveCommandLogs(emptyList())
+    }
+
+    fun clearSecurityAlertsOnly() {
+        _securityAlerts.value = emptyList()
+        saveSecurityAlerts(emptyList())
     }
 
     fun addSecurityAlert(alert: SecurityAlert): Result<String> {
@@ -498,11 +549,13 @@ class LocalShuvoStore(context: Context) {
         val safeSummary = com.example.core.PrivacyRedactor.redact(alert.summary)
         val safeSource = com.example.core.PrivacyRedactor.redact(alert.sourceText)
         if (safeSummary != alert.summary || safeSource != alert.sourceText) recordRedactedSecret()
+        val ts = if (alert.timestampMs > 0L) alert.timestampMs else System.currentTimeMillis()
         val item = alert.copy(
             id = id,
             userId = LOCAL_UID,
             summary = safeSummary,
             sourceText = safeSource,
+            timestampMs = ts,
             createdAt = Timestamp.now(),
             updatedAt = Timestamp.now(),
         )
@@ -522,7 +575,15 @@ class LocalShuvoStore(context: Context) {
     }
 
     fun clearAllLocalData() {
+        val clearVersion = logsWriteVersion.incrementAndGet()
         prefs.edit().clear().apply()
+        runCatching {
+            historyWriteExecutor.execute {
+                if (logsWriteVersion.get() == clearVersion) {
+                    runCatching { prefs.edit().remove(KEY_LOGS).apply() }
+                }
+            }
+        }
         _profile.value = defaultProfile()
         _commandLogs.value = emptyList()
         _reminders.value = emptyList()
@@ -555,7 +616,7 @@ class LocalShuvoStore(context: Context) {
             put("voiceRepliesEnabled", p.voiceRepliesEnabled)
             put("batterySaverThreshold", p.batterySaverThreshold)
             put("replyTone", p.replyTone)
-            put("speechRate", if (p.speechRate.isFinite()) p.speechRate else 1.0)
+            put("speechRate", if (p.speechRate.isFinite()) p.speechRate else com.example.core.VoiceController.DEFAULT_FEMALE_RATE.toDouble())
             put("nightGuardEnabled", p.nightGuardEnabled)
             put("nightGuardStartHour", p.nightGuardStartHour)
             put("nightGuardEndHour", p.nightGuardEndHour)
@@ -570,7 +631,7 @@ class LocalShuvoStore(context: Context) {
             put("hideVoiceUiEnabled", p.hideVoiceUiEnabled)
             put("postSpeechPatienceMs", p.postSpeechPatienceMs)
             put("speechContinuationMs", p.speechContinuationMs)
-            put("voicePitch", if (p.voicePitch.isFinite()) p.voicePitch else 1.03)
+            put("voicePitch", if (p.voicePitch.isFinite()) p.voicePitch else com.example.core.VoiceController.DEFAULT_FEMALE_PITCH.toDouble())
             put("tutorialCompleted", p.tutorialCompleted)
             put("pronunciationStreak", p.pronunciationStreak)
             put("pronunciationHistoryCsv", p.pronunciationHistoryCsv)
@@ -682,7 +743,7 @@ class LocalShuvoStore(context: Context) {
 
     private fun sanitizeImportedObject(key: String, obj: JSONObject) {
         val textFields = when (key) {
-            KEY_LOGS -> listOf("rawCommand", "aiSummary", "targetValue")
+            KEY_LOGS -> listOf("rawCommand", "aiSummary", "targetValue", "responseText")
             KEY_REMINDERS -> listOf("title", "locationTag")
             KEY_SHORTCUTS -> listOf("triggerPhrase", "title")
             KEY_EXPENSES -> listOf("title", "merchant", "note")
@@ -733,6 +794,8 @@ class LocalShuvoStore(context: Context) {
             }
             val rl = obj.optString("riskLevel", "LOW").uppercase()
             obj.put("riskLevel", if (rl in setOf("LOW", "MEDIUM", "HIGH")) rl else "LOW")
+            val src = obj.optString("inputSource", "TYPED").uppercase()
+            obj.put("inputSource", if (src == "VOICE") "VOICE" else "TYPED")
         }
         if (key == KEY_EXPENSES) {
             if (obj.has("amount")) {
@@ -767,7 +830,8 @@ class LocalShuvoStore(context: Context) {
         val raw = prefs.getString(KEY_PROFILE, null) ?: return defaultProfile()
         return try {
             val o = JSONObject(raw)
-            val rawRate = o.optDouble("speechRate", 1.0)
+            val defaultRate = com.example.core.VoiceController.DEFAULT_FEMALE_RATE.toDouble()
+            val rawRate = o.optDouble("speechRate", defaultRate)
             val rawBudget = o.optDouble("monthlyBudgetLimit", 0.0)
             UserProfile(
                 id = LOCAL_UID,
@@ -787,7 +851,7 @@ class LocalShuvoStore(context: Context) {
                 voiceRepliesEnabled = o.optBoolean("voiceRepliesEnabled", true),
                 batterySaverThreshold = o.optLong("batterySaverThreshold", 20L).coerceIn(5L, 60L),
                 replyTone = normalizeReplyTone(o.optString("replyTone", "FRIENDLY"), "FRIENDLY"),
-                speechRate = (if (rawRate.isFinite()) rawRate else 1.0).coerceIn(0.65, 1.5),
+                speechRate = (if (rawRate.isFinite()) rawRate else defaultRate).coerceIn(0.65, 1.5),
                 nightGuardEnabled = o.optBoolean("nightGuardEnabled", false),
                 nightGuardStartHour = o.optInt("nightGuardStartHour", 23).coerceIn(0, 23),
                 nightGuardEndHour = o.optInt("nightGuardEndHour", 6).coerceIn(0, 23),
@@ -876,21 +940,38 @@ class LocalShuvoStore(context: Context) {
             aiSummary = o.optString("aiSummary"),
             targetValue = o.optString("targetValue"),
             steps = readStringList(o.optJSONArray("steps")),
+            inputSource = if (o.optString("inputSource", "TYPED").equals("VOICE", ignoreCase = true)) "VOICE" else "TYPED",
+            responseText = o.optString("responseText", ""),
+            timestampMs = o.optLong("timestampMs", 0L),
         )
     }
 
-    private fun saveCommandLogs(items: List<CommandLog>) = writeArray(KEY_LOGS, items) { item ->
-        JSONObject().apply {
-            put("id", item.id)
-            put("rawCommand", item.rawCommand)
-            put("normalizedIntent", item.normalizedIntent)
-            put("actionType", item.actionType)
-            put("riskLevel", item.riskLevel)
-            put("executionMode", item.executionMode)
-            put("status", item.status)
-            put("aiSummary", item.aiSummary)
-            put("targetValue", item.targetValue)
-            put("steps", JSONArray(item.steps))
+    private fun saveCommandLogs(items: List<CommandLog>) {
+        // Snapshot immutable list reference on caller thread; serialize JSON & write asynchronously (FIFO).
+        val version = logsWriteVersion.incrementAndGet()
+        runCatching {
+            historyWriteExecutor.execute {
+                if (logsWriteVersion.get() != version) return@execute
+                runCatching {
+                    writeArray(KEY_LOGS, items) { item ->
+                        JSONObject().apply {
+                            put("id", item.id)
+                            put("rawCommand", item.rawCommand)
+                            put("normalizedIntent", item.normalizedIntent)
+                            put("actionType", item.actionType)
+                            put("riskLevel", item.riskLevel)
+                            put("executionMode", item.executionMode)
+                            put("status", item.status)
+                            put("aiSummary", item.aiSummary)
+                            put("targetValue", item.targetValue)
+                            put("steps", JSONArray(item.steps))
+                            put("inputSource", if (item.inputSource.equals("VOICE", ignoreCase = true)) "VOICE" else "TYPED")
+                            put("responseText", item.responseText)
+                            put("timestampMs", item.timestampMs)
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1024,6 +1105,7 @@ class LocalShuvoStore(context: Context) {
             summary = o.optString("summary"),
             sourceText = o.optString("sourceText"),
             resolved = o.optBoolean("resolved", false),
+            timestampMs = o.optLong("timestampMs", 0L),
         )
     }
 
@@ -1035,6 +1117,7 @@ class LocalShuvoStore(context: Context) {
             put("summary", item.summary)
             put("sourceText", item.sourceText)
             put("resolved", item.resolved)
+            put("timestampMs", item.timestampMs)
         }
     }
 

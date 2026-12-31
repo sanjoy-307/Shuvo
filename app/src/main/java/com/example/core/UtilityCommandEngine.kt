@@ -28,6 +28,10 @@ data class VoiceContextSnapshot(
     val lastOpenedApp: String = "",
     val lastActionType: String = "",
     val lastTargetValue: String = "",
+    val previousOpenedApp: String = "",
+    val previousActionType: String = "",
+    val previousTargetValue: String = "",
+    val previousTimestampMs: Long = 0L,
     val lastDraftKind: String = "", // "SMS" or "EMAIL"
     val lastDraftRecipient: String = "",
     val lastDraftSubject: String = "",
@@ -38,6 +42,13 @@ data class VoiceContextSnapshot(
     fun isActive(nowMs: Long = System.currentTimeMillis(), ttlMs: Long = DEFAULT_TTL_MS): Boolean {
         if (lastOpenedApp.isBlank() && lastActionType.isBlank() && pendingSmsRecipient.isBlank()) return false
         if (lastTimestampMs > 0L && nowMs - lastTimestampMs > ttlMs) return false
+        return true
+    }
+
+    fun hasActivePreviousApp(nowMs: Long = System.currentTimeMillis(), ttlMs: Long = DEFAULT_TTL_MS): Boolean {
+        if (previousOpenedApp.isBlank()) return false
+        val refTs = if (previousTimestampMs > 0L) previousTimestampMs else lastTimestampMs
+        if (refTs > 0L && nowMs - refTs > ttlMs) return false
         return true
     }
 

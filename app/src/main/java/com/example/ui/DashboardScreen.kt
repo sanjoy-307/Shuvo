@@ -38,8 +38,11 @@ import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DirectionsCar
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.DocumentScanner
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Notifications
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Stop
@@ -123,6 +126,8 @@ fun DashboardScreen(
     onDismissClipboardAnalysis: () -> Unit = {},
     onSaveClipboardAsNote: (String) -> Unit = {},
     onToggleHideVoiceUi: (Boolean) -> Unit = {},
+    onCancelProcessing: () -> Unit = {},
+    onOpenHistory: (com.example.core.HistoryFolderFilter) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val mode = AssistantMode.fromRaw(profile?.assistantMode)
@@ -413,6 +418,25 @@ fun DashboardScreen(
                                 }
                             }
 
+                            // Cancel button while processing so the user can never feel trapped in AI Analysis
+                            AnimatedVisibility(visible = uiState.isProcessing) {
+                                TextButton(
+                                    onClick = onCancelProcessing,
+                                    modifier = Modifier
+                                        .padding(top = 4.dp)
+                                        .testTag("cancel_processing_button"),
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.Stop,
+                                        contentDescription = "Cancel processing",
+                                        tint = DangerRose,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("বাতিল করুন", color = DangerRose)
+                                }
+                            }
+
                             // Actionable Voice Error Banner with System Dialog Fallback
                             AnimatedVisibility(visible = !uiState.voiceErrorBanner.isNullOrBlank()) {
                                 Surface(
@@ -437,6 +461,26 @@ fun DashboardScreen(
                                             Text("ভয়েস ডায়ালগ")
                                         }
                                     }
+                                }
+                            }
+
+                            // Compact on-device diagnostic code for physical-device STT/AI troubleshooting (no ADB needed)
+                            AnimatedVisibility(visible = uiState.lastDiagnosticLine.isNotBlank()) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier
+                                        .padding(top = 6.dp)
+                                        .testTag("voice_diagnostic_line"),
+                                ) {
+                                    Text(
+                                        text = uiState.lastDiagnosticLine,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    )
                                 }
                             }
 
@@ -655,15 +699,6 @@ fun DashboardScreen(
                 }
             }
 
-            // Idea #10: Smart Weekly Insights & Forecast Chart
-            item {
-                InsightsChartCard(
-                    expenses = expenses,
-                    logs = logs,
-                    shortcuts = shortcuts,
-                )
-            }
-
             // Quick Actions Carousel
             item {
                 Text("দ্রুত কাজ", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
@@ -703,55 +738,99 @@ fun DashboardScreen(
                 }
             }
 
-            // Recent Activity Header
+            // Clean separated History & Notifications folder entry (keeps Home clutter-free!)
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                val voiceCount = remember(logs) { logs.count { it.inputSource.equals("VOICE", ignoreCase = true) } }
+                val typedCount = remember(logs) { logs.count { !it.inputSource.equals("VOICE", ignoreCase = true) } }
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.62f),
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(20.dp))
+                        .testTag("home_history_folder_card"),
                 ) {
-                    Text("সাম্প্রতিক কাজের ইতিহাস", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onBackground)
-                    if (logs.isNotEmpty()) {
-                        TextButton(onClick = onUndoLast) {
-                            Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("শেষ কাজ Undo")
-                        }
-                    }
-                }
-            }
-
-            if (logs.isEmpty()) {
-                item {
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
-                        shape = RoundedCornerShape(18.dp),
-                        modifier = Modifier.fillMaxWidth(),
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Icon(Icons.Rounded.Mic, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(32.dp))
-                            Text("এখনো কোনো কমান্ড নেই", style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "উপরে মাইক বাটনে চাপ দিয়ে বলুন অথবা “দৈনিক ব্রিফিং” চেষ্টা করুন।",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            Button(
-                                onClick = { onSubmitCommand("আজকের দিনের রুটিন সাজিয়ে দাও") },
-                                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.primary),
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                                Text("হিস্ট্রি ও নোটিফিকেশন", style = MaterialTheme.typography.titleMedium)
+                            }
+                            TextButton(
+                                onClick = { onOpenHistory(com.example.core.HistoryFolderFilter.ALL) },
+                                modifier = Modifier.testTag("open_history_tab_button"),
                             ) {
-                                Text("একটি উদাহরণ চেষ্টা করুন")
+                                Text("সব দেখুন")
                             }
                         }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Surface(
+                                onClick = { onOpenHistory(com.example.core.HistoryFolderFilter.VOICE) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = ElectricTeal.copy(alpha = 0.14f),
+                                modifier = Modifier.weight(1f).testTag("home_folder_voice"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Mic, contentDescription = "ভয়েস হিস্ট্রি", tint = ElectricTeal, modifier = Modifier.size(18.dp))
+                                    Text("$voiceCount", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text("ভয়েস", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            Surface(
+                                onClick = { onOpenHistory(com.example.core.HistoryFolderFilter.TYPED) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = LuminousCyan.copy(alpha = 0.14f),
+                                modifier = Modifier.weight(1f).testTag("home_folder_typed"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Keyboard, contentDescription = "টাইপ হিস্ট্রি", tint = LuminousCyan, modifier = Modifier.size(18.dp))
+                                    Text("$typedCount", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text("টাইপ", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                            Surface(
+                                onClick = { onOpenHistory(com.example.core.HistoryFolderFilter.NOTIFICATIONS) },
+                                shape = RoundedCornerShape(14.dp),
+                                color = ManualAmber.copy(alpha = 0.14f),
+                                modifier = Modifier.weight(1f).testTag("home_folder_alerts"),
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(10.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Notifications, contentDescription = "পুরোনো নোটিফিকেশন", tint = ManualAmber, modifier = Modifier.size(18.dp))
+                                    Text("${alerts.size}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                                    Text("সতর্কতা", style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
+                        if (logs.isEmpty()) {
+                            Text(
+                                "ভয়েস বা টাইপ করলে তারিখ ও সময়সহ এখানে আলাদা ফোল্ডারে জমা হবে।",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                     }
-                }
-            } else {
-                items(logs.take(12), key = { it.id }) { log ->
-                    CommandHistoryRow(log)
                 }
             }
 

@@ -7,6 +7,8 @@ import android.app.SearchManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
 import android.location.LocationManager
 import android.media.AudioManager
 import android.net.ConnectivityManager
@@ -136,6 +138,7 @@ object DeviceActionExecutor {
         val (action, labelBn) = when (target) {
             "WIFI" -> Settings.ACTION_WIFI_SETTINGS to "Wi-Fi সেটিংস"
             "BLUETOOTH" -> Settings.ACTION_BLUETOOTH_SETTINGS to "Bluetooth সেটিংস"
+            "HOTSPOT" -> Settings.ACTION_WIRELESS_SETTINGS to "Hotspot ও Network সেটিংস"
             "MOBILE_NETWORK" -> Settings.ACTION_NETWORK_OPERATOR_SETTINGS to "Mobile Network সেটিংস"
             "AIRPLANE" -> Settings.ACTION_AIRPLANE_MODE_SETTINGS to "Airplane Mode সেটিংস"
             "DISPLAY", "BRIGHTNESS" -> Settings.ACTION_DISPLAY_SETTINGS to "Display ও Brightness সেটিংস"
@@ -285,7 +288,7 @@ object DeviceActionExecutor {
     fun openMusic(context: Context): ActionExecutionResult {
         val ok = safeStartActivity(context, Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_APP_MUSIC))
         return if (ok) ActionExecutionResult(true, "মিউজিক অ্যাপ খোলা হয়েছে।", "music_intent")
-        else launchApp(context, "spotify")
+        else ActionExecutionResult(false, "ডিভাইসে কোনো ডিফল্ট মিউজিক অ্যাপ পাওয়া যায়নি।", "no_music_app")
     }
 
     fun performWebSearch(context: Context, rawTarget: String): ActionExecutionResult {
@@ -379,6 +382,53 @@ object DeviceActionExecutor {
         val ok = ShuvoAccessibilityService.performQuickSettings()
         return if (ok) ActionExecutionResult(true, "কুইক সেটিংস খোলা হয়েছে।", "a11y_quick_settings")
         else ActionExecutionResult(false, "কুইক সেটিংস খোলা যায়নি।")
+    }
+
+    @Volatile private var lastTorchEnabled: Boolean = false
+
+    /**
+     * Direct hardware torch control via CameraManager.setTorchMode (API 23+, requires NO CAMERA
+     * runtime permission). Falls back to Quick Settings only when hardware flash is unavailable,
+     * busy, or when user explicitly asks for flashlight settings.
+     */
+    fun performFlashlight(context: Context, modeHint: String = "TOGGLE"): ActionExecutionResult {
+        if (modeHint.equals("SETTINGS", ignoreCase = true)) {
+            return performOpenQuickSettings()
+        }
+        val targetOn = when (modeHint.uppercase()) {
+            "ON" -> true
+            "OFF" -> false
+            else -> !lastTorchEnabled
+        }
+        return try {
+            val cm = context.getSystemService(CameraManager::class.java)
+                ?: return performOpenQuickSettings()
+            val torchCameraId = cm.cameraIdList.firstOrNull { id ->
+                val chars = cm.getCameraCharacteristics(id)
+                val hasFlash = chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+                val facing = chars.get(CameraCharacteristics.LENS_FACING)
+                hasFlash && facing == CameraCharacteristics.LENS_FACING_BACK
+            } ?: cm.cameraIdList.firstOrNull { id ->
+                cm.getCameraCharacteristics(id).get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            }
+            if (torchCameraId == null) {
+                return ActionExecutionResult(
+                    ok = false,
+                    messageBn = "এই ডিভাইসে হার্ডওয়্যার ফ্ল্যাশলাইট পাওয়া যায়নি।",
+                    method = "torch_unavailable",
+                )
+            }
+            cm.setTorchMode(torchCameraId, targetOn)
+            lastTorchEnabled = targetOn
+            ActionExecutionResult(
+                ok = true,
+                messageBn = if (targetOn) "ফ্ল্যাশলাইট চালু করা হয়েছে।" else "ফ্ল্যাশলাইট বন্ধ করা হয়েছে।",
+                method = "camera_manager_torch",
+            )
+        } catch (e: Exception) {
+            Log.w("DeviceActionExecutor", "Direct torch control failed (${e.javaClass.simpleName}); falling back to Quick Settings")
+            performOpenQuickSettings()
+        }
     }
 
     fun performTakeScreenshot(): ActionExecutionResult {
@@ -502,7 +552,7 @@ object DeviceActionExecutor {
         }
         val ok = safeStartActivity(context, mediaIntent)
         return if (ok) ActionExecutionResult(true, "মিডিয়া প্লেয়ারে “$clean” খোঁজা হচ্ছে।", "media_search")
-        else performWebSearch(context, "youtube:$clean")
+        else ActionExecutionResult(false, "কোনো মিডিয়া প্লেয়ার অ্যাপে “$clean” খোঁজার সুবিধা পাওয়া যায়নি।", "no_media_player")
     }
 
     fun openShareMediaPicker(context: Context, kind: String): ActionExecutionResult {

@@ -316,7 +316,7 @@ class ZeroDefectVoiceCompletionAuditTest {
 
     @Test
     fun `viewmodel end-to-end pipeline preserves stability security and recovery across all flows`() {
-        val vm = MainViewModel(store, ShuvoAiEngine())
+        val vm = MainViewModel(store, ShuvoAiEngine(), backgroundDispatcher = kotlinx.coroutines.Dispatchers.Main.immediate)
         val spoken = mutableListOf<String>()
 
         fun drainMain() {

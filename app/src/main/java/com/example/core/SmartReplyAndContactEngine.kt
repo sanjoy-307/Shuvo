@@ -20,17 +20,27 @@ sealed interface ContactResolutionOutcome {
 
 object ContactResolver {
     private val ambiguousPronouns = setOf(
-        "তাকে", "ওকে", "একে", "উনাকে", "ওই লোক", "ওই লোকটাকে", "লোকটাকে",
-        "আগের জন", "আগের জনকে", "শেষের জন", "him", "her", "them", "that person",
-        "the person", "someone", "anyone", "কেউ",
+        "তাকে", "ওকে", "একে", "উনাকে", "ওকেকে", "তাকেকে", "উনাকেকে", "একেকে",
+        "ওই লোক", "ওই লোকটা", "ওই লোকটাকে", "ওই লোকটিকে",
+        "এই লোক", "এই লোকটা", "এই লোকটাকে", "এই লোকটিকে",
+        "লোকটা", "লোকটি", "লোকটাকে", "লোকটিকে", "ভদ্রলোক", "ভদ্রলোককে",
+        "আগের জন", "আগের জনকে", "শেষের জন", "শেষের জনকে",
+        "তাদের", "কাউকে", "একজনকে", "একজন", "বন্ধু", "বন্ধুকে",
+        "ওটা", "এটা", "ওইটা", "এইটা", "ওটাকে", "এটাকে", "ওইটাকে", "এইটাকে",
+        "ওই অ্যাপ", "এই অ্যাপ", "it", "this", "that", "the app",
+        "him", "her", "them", "himকে", "herকে", "that guy", "this guy",
+        "that person", "this person", "the person", "someone", "anyone", "কেউ",
     )
 
     fun isAmbiguousPronoun(rawQuery: String): Boolean {
         val norm = normalize(rawQuery)
         if (norm.isBlank()) return true
         if (norm in ambiguousPronouns) return true
-        if (listOf("ওই যে লোক", "কল দিতে বলেছিলাম", "তাকে কল").any { it in norm }) return true
-        return Regex("^(?:হে\\s+শুভ\\s+)?(?:ওকে|তাকে|উনাকে|একে)\\s+(?:কল|ফোন)(?:\\s+(?:দাও|করো|দিন|দে))?$").matches(norm)
+        if (listOf("ওই যে লোক", "এই যে লোক", "এই লোকটা", "ওই লোকটা", "কল দিতে বলেছিলাম", "তাকে কল", "তাকে একটা কল", "ওকে কল", "ওকে একটা কল", "ওকেকে কল", "তাকেকে কল").any { it in norm }) return true
+        val bnPronounAlt = "(?:ওকেকে|তাকেকে|উনাকেকে|একেকে|ওকে|তাকে|উনাকে|একে|তাদের|কাউকে|একজনকে|বন্ধু(?:কে)?|লোকটা(?:কে)?|লোকটি(?:কে)?|(?:ওই|এই)\\s+লোক(?:টা(?:কে)*|টি(?:কে)*)?|আগের\\s+জন(?:কে)?|শেষের\\s+জন(?:কে)?)"
+        if (Regex("^(?:(?:হে|হেই|হ্যালো|হাই)\\s+শুভ\\s+)?(?:(?:ওই|এই)\\s+যে\\s+)?$bnPronounAlt\\s+(?:একটা\\s+|একটি\\s+)?(?:কল|ফোন)(?:\\s+(?:দাও|করো|দিন|দে))?$").matches(norm)) return true
+        if (Regex("^(?:(?:hey|hi|hello)\\s+shuvo\\s+)?(?:call|dial|phone|ring)\\s+(?:him|her|them|someone|anyone|that\\s+guy|this\\s+guy|that\\s+person|this\\s+person|the\\s+person)(?:কে)?$").matches(norm)) return true
+        return false
     }
 
     fun normalize(raw: String): String = raw

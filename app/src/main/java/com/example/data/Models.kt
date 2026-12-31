@@ -26,7 +26,7 @@ data class UserProfile(
     val voiceRepliesEnabled: Boolean = true,
     val batterySaverThreshold: Long = 20L,
     val replyTone: String = "FRIENDLY", // FRIENDLY, PROFESSIONAL, CONCISE
-    val speechRate: Double = 1.0,
+    val speechRate: Double = com.example.core.VoiceController.DEFAULT_FEMALE_RATE.toDouble(),
     val nightGuardEnabled: Boolean = false,
     val nightGuardStartHour: Int = 23,
     val nightGuardEndHour: Int = 6,
@@ -63,6 +63,9 @@ data class CommandLog(
     val aiSummary: String = "",
     val targetValue: String = "",
     val steps: List<String> = emptyList(),
+    val inputSource: String = "TYPED", // VOICE | TYPED
+    val responseText: String = "",
+    val timestampMs: Long = System.currentTimeMillis(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 )
@@ -148,6 +151,7 @@ data class SecurityAlert(
     val summary: String = "",
     val sourceText: String = "",
     val resolved: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null,
 )

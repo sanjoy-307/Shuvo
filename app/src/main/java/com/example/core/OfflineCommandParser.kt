@@ -50,6 +50,10 @@ object OfflineCommandParser {
         "hi", "hello", "hey", "ok", "okay", "thanks", "thank you", "bye", "help",
         "হ্যালো", "হাই", "ধন্যবাদ", "কেমন আছো", "তুমি কে", "আজকের আবহাওয়া", "কি খবর",
         "রুটিন", "দৈনিক ব্রিফিং", "ব্রিফিং", "গল্প", "কবিতা", "হিসাব", "বাজেট", "খরচ",
+        "খোলো", "খুলো", "খুলে", "ওপেন", "চালু", "চালাও", "যাও", "দাও", "দে", "দিন", "কর", "করো",
+        "open", "launch", "start", "run", "kholo", "chalu", "jao", "dao",
+        "it", "this", "that", "টাকা", "ওটা", "এটা", "ওইটা", "এইটা",
+        "eta", "eita", "ota", "oita", "agerta", "agertar",
     )
 
     fun normalizeBengaliDigits(input: String): String {
@@ -68,6 +72,9 @@ object OfflineCommandParser {
 
     fun normalizeInput(rawInput: String): String {
         return rawInput
+            .replace("\u09DF", "\u09AF\u09BC") // য় -> য় (matches parser literals)
+            .replace("\u09DC", "\u09A1\u09BC") // ড় -> ড়
+            .replace("\u09DD", "\u09A2\u09BC") // ঢ় -> ঢ়
             .replace(Regex("[\u200C\u200D]"), "")
             .replace(Regex("\\s+"), " ")
             .trim()
@@ -140,6 +147,14 @@ object OfflineCommandParser {
             .trimEnd('.', '।', '!', '?')
             .trim()
         if (cleaned.length < 6) return listOf(cleaned)
+        // Fast path: skip all regex splitting/double-parsing when no compound connector or delimiter exists
+        val lowerFast = cleaned.lowercase()
+        val hasPotentialConnector = cleaned.contains(',') ||
+            cleaned.contains(';') ||
+            "এবং" in cleaned || "তারপর" in cleaned || "এরপর" in cleaned ||
+            "পরে" in cleaned || "আর" in cleaned ||
+            " and " in lowerFast || " then " in lowerFast || " ar " in lowerFast
+        if (!hasPotentialConnector) return listOf(cleaned)
         // Collapse repeated consecutive connectors ("এবং এবং" -> "এবং", "then then" -> "then")
         val normalized = cleaned
             .replace(Regex("\\b(and|then|ar)\\s+\\1\\b", RegexOption.IGNORE_CASE), "$1")
@@ -223,23 +238,155 @@ object OfflineCommandParser {
         val rawLowerCheck = normalizeBengaliDigits(rawCleaned).lowercase().replace(Regex("\\s+"), " ").trim()
         if (rawLowerCheck.isBlank()) return null
 
+        // Explicit negative / abort guard: never execute any device action on negated commands
+        // ("বন্ধ করো না", "বন্ধ করো না থাক", "খুলো না", "কল করো না", "don't open youtube", "don't call rahim")
+        val rawOrigLowerPre = normalizeBengaliDigits(rawInput).lowercase().replace(Regex("\\s+"), " ").trim()
+        // Inline self-correction ("না, YouTube না, Chrome খুলে দাও" / "YouTube না, Chrome খোলো" / "no, not YouTube, open Chrome"):
+        // Strictly requires a comma after the negated target AND forbids action verbs in the negated prefix
+        // so negated verb-first commands like "খুলো না YouTube" NEVER execute!
+        val inlineSelfCorrectionMatch = Regex(
+            "^(?:না[,\\s]+)?([^,]{1,40})\\s+না,\\s*(.+)$",
+            RegexOption.IGNORE_CASE,
+        ).find(rawCleaned)
+            ?: Regex(
+                "^(?:no[,\\s]+)?not\\s+([^,]{1,40}),\\s*(?:please\\s+)?(.+)$",
+                RegexOption.IGNORE_CASE,
+            ).find(rawCleaned)
+        if (inlineSelfCorrectionMatch != null) {
+            val rejectedPart = inlineSelfCorrectionMatch.groupValues[1].lowercase().trim()
+            val replacement = inlineSelfCorrectionMatch.groupValues[2].trim()
+            val repLower = normalizeBengaliDigits(replacement).lowercase().replace(Regex("\\s+"), " ").trim()
+            val rejectedHasVerb = Regex(
+                "(?:খোলো|খুলো|খুলে|চালু|বন্ধ|কল|ফোন|মেসেজ|পাঠাও|পাঠিও|ডিলিট|মুছে|বাড়া|কমা|থামো|দেখাও|দেখা|ঢুকো|ঢুক|open|close|call|dial|send|delete|turn|stop)",
+                RegexOption.IGNORE_CASE,
+            ).containsMatchIn(rejectedPart)
+            if (!rejectedHasVerb &&
+                replacement.isNotBlank() &&
+                replacement.length < rawCleaned.length &&
+                !isExplicitNegativeCommand(repLower) &&
+                !repLower.startsWith("না ") &&
+                !repLower.contains(" না ") &&
+                !SecurityPolicy.isHighRiskEarly(repLower)
+            ) {
+                val repParsed = parseSingle(replacement, context, nowMs)
+                if (repParsed != null && repParsed.actionType !in setOf("MONEY_TRANSFER", "DELETE_DATA", "SOS")) {
+                    return repParsed
+                }
+            }
+        }
+        // Missing-app disclaimer + explicit command ("আমার ফোনে YouTube নেই, YouTube খোলো"):
+        // Still route the explicit requested target through OPEN_APP so resolver honestly reports NotFound
+        // instead of failing into slow AI analysis or opening Chrome.
+        val missingAppPrefixMatch = Regex(
+            "^(?:আমার\\s+ফোনে|এই\\s+ফোনে|ফোনে|my\\s+phone\\s+doesn'?t\\s+have)\\s+[^,]{1,40}(?:নেই|নাই|not\\s+installed),\\s*(.+)$",
+            RegexOption.IGNORE_CASE,
+        ).find(rawCleaned)
+        if (missingAppPrefixMatch != null) {
+            val explicitTail = missingAppPrefixMatch.groupValues[1].trim()
+            val tailLower = normalizeBengaliDigits(explicitTail).lowercase().trim()
+            if (explicitTail.isNotBlank() && !isExplicitNegativeCommand(tailLower)) {
+                val tailParsed = parseSingle(explicitTail, context, nowMs)
+                if (tailParsed != null && tailParsed.actionType == "OPEN_APP") return tailParsed
+            }
+        }
+        if (isExplicitNegativeCommand(rawOrigLowerPre) || isExplicitNegativeCommand(rawLowerCheck)) {
+            return null
+        }
+
+        // Explicit contextual revert/correction phrases ("না, ওইটা না, আগেরটারটা করো", "মানে আগেরটা না, তার আগেরটা")
+        // Resolve ONLY when active previous app context exists; otherwise reject cleanly as null.
+        val revertPreviousPhrases = setOf(
+            "না, ওইটা না, আগেরটারটা করো", "না ওইটা না আগেরটারটা করো",
+            "না, ওইটা না, আগেরটা করো", "না ওইটা না আগেরটা করো",
+            "না, এটা না, আগেরটা করো", "না এটা না আগেরটা করো",
+            "না, আগেরটার আগেরটা করো", "আগেরটার আগেরটা করো", "আগেরটার আগেরটা",
+            "ওইটা না আগেরটা", "ওইটা না, আগেরটা", "ওইটা না আগেরটারটা করো",
+            "আগেরটারটা করো", "আগেরটা করো",
+            "মানে আগেরটা না, তার আগেরটা", "আগেরটা না, তার আগেরটা", "তার আগেরটা",
+            "no not that one, do the previous one", "no, not that one, do the previous one",
+            "no, the one before the previous one", "the one before the previous one",
+            "not that one, the previous one", "not that one, do the previous one",
+            "do the previous one", "switch back to previous", "go back to previous app",
+            "আগেরটা আবার চালাও", "agerta abar chalao", "open the previous one again", "reopen the previous app",
+            "na, oita na, agerta koro", "na oita na agerta koro", "na, oita na, agertar ta koro",
+            "na, eta na, agerta koro", "na eta na agerta koro", "oita na agerta",
+        )
+        if (rawLowerCheck in revertPreviousPhrases) {
+            return parseRevertToPreviousContext(context, nowMs)
+        }
+
         // Block negative/abort fragments immediately so "বন্ধ করো না" or "না, এটা না" never trigger self-correction
         val abortFragments = setOf(
             "না, এটা না", "না না, এটা না", "না না, অন্যটা", "বন্ধ করো না", "এটা না", "ওটা না", "এটা নয়",
             "এইটা না, ওইটা করো", "এইটা না ওইটা করো", "এটা না, ওটা করো", "এটা না ওটা করো",
             "মানে আগেরটা না, তার আগেরটা", "আগেরটা না, তার আগেরটা", "তার আগেরটা",
             "ওইটা করো", "ওটা করো", "এটা করো", "এইটা করো",
+            "এটা খুঁজে দাও", "ওটা খুঁজে দাও", "ওইটা খুঁজে দাও", "এইটা খুঁজে দাও",
+            "এটা খোঁজো", "ওটা খোঁজো", "এটা সার্চ করো", "ওটা সার্চ করো",
+            "কিছু খুঁজে দাও", "খুঁজে দাও", "find it", "search it", "search that",
             "কিছু না", "বাদ দাও", "থাক লাগবে না", "অন্যটা", "আরেকটা", "শেষেরটা", "ওটা", "এটা",
             "forget it", "never mind", "wait", "একটু wait", "থামো একটু", "থামো তো", "দাঁড়াও",
         )
         if (rawLowerCheck in abortFragments) return null
-        // Guard ambiguous pronoun calls early (on rawInput BEFORE 'ওকে' is stripped as a filler!)
-        // so they NEVER fall through to bare 'কল দাও' or trailing 'দাও' app-launch extraction.
+        // Early ambiguous pronoun guard (NEVER preempts HIGH-risk money/OTP/PIN/password/delete phrases!)
         val rawOrigLower = normalizeBengaliDigits(rawInput).lowercase().replace(Regex("\\s+"), " ").trim()
-        if (listOf("কল", "ফোন", "call").any { it in rawOrigLower } &&
-            (ContactResolver.isAmbiguousPronoun(rawInput) || ContactResolver.isAmbiguousPronoun(rawCleaned))
-        ) {
-            return null
+        val isHighRiskEarly = SecurityPolicy.isHighRiskEarly(rawOrigLower)
+        if (!isHighRiskEarly) {
+            val wakeLead = "(?:(?:(?:হে|হেই|হ্যালো|হাই|আচ্ছা|শোনো|শুনো|ওহে|ওরে|hey|hi|ok|hello)\\s+)?(?:শুভ|shuvo)[,\\s]+|(?:আচ্ছা|একটু|উম|হুম|আসলে|মানে|বলছি|বলছিলাম|দেখো|সত্যি|দোস্ত|ভাই|স্যার|আরে|ওকে|ওরে|তো|আর|আজকে|গতকাল|হ্যালো|হাই|শোনো|শুনো|প্লিজ|hmm|uh|wait|actually|listen|well|bro|sir|please|plz|pls|no|oh|ah|ok|okay|hi|hello|hey)[,\\s]+)*"
+            val bnPronounAlt = "(?:ওকে(?:কে)*|তাকে(?:কে)*|উনাকে(?:কে)*|একে(?:কে)*|লোকটা(?:কে)*|লোকটি(?:কে)*|(?:ওই|এই)\\s+লোক(?:টা(?:কে)*|টি(?:কে)*)?|আগের\\s+জন(?:কে)*|শেষের\\s+জন(?:কে)*|কাউকে(?:কে)*|তাদের(?:কে)*|একজনকে(?:কে)*|বন্ধু(?:কে)*|(?:ওটা|এটা|ওইটা|এইটা|(?:ওই|এই)\\s+অ্যাপ)(?:কে)*)"
+            val enPronounAlt = "(?:him|her|them|someone|anyone|that\\s+person|this\\s+person|the\\s+person|that\\s+guy|this\\s+guy|the\\s+app|it|this|that)(?:কে)*"
+            val anyPronounAlt = "(?:$bnPronounAlt|$enPronounAlt)"
+            val mentionsCallEarly = listOf("কল", "ফোন", "call", "dial", "phone", "ring").any { it in rawOrigLower }
+            if (mentionsCallEarly) {
+                val ambiguousCallPattern = Regex(
+                    "^$wakeLead(?:ওই\\s+যে\\s+|এই\\s+যে\\s+)?$anyPronounAlt\\s+(?:একটা\\s+|একটি\\s+)?(?:কল|ফোন|call|dial|phone|ring)|^$wakeLead(?:call|dial|phone|ring)\\s+(?:ওই\\s+যে\\s+|এই\\s+যে\\s+)?$anyPronounAlt(?=$|\\s)",
+                    RegexOption.IGNORE_CASE,
+                )
+                if (ContactResolver.isAmbiguousPronoun(rawInput) ||
+                    ContactResolver.isAmbiguousPronoun(rawCleaned) ||
+                    ambiguousCallPattern.containsMatchIn(rawOrigLower) ||
+                    ambiguousCallPattern.containsMatchIn(rawLowerCheck)
+                ) {
+                    return null
+                }
+            }
+            val mentionsMsgEarly = listOf("মেসেজ", "ম্যাসেজ", "sms", "এসএমএস", "message", "text", "টেক্সট").any { it in rawOrigLower }
+            if (mentionsMsgEarly) {
+                val ambiguousSmsPrefix = Regex(
+                    "^$wakeLead(?:ওই\\s+যে\\s+|এই\\s+যে\\s+)?$anyPronounAlt\\s+(?:একটা\\s+|একটি\\s+|এই\\s+|a\\s+|an\\s+|the\\s+)?(?:মেসেজ|ম্যাসেজ|sms|এসএমএস|message|text|টেক্সট)",
+                    RegexOption.IGNORE_CASE,
+                )
+                val ambiguousSmsEnVerb = Regex(
+                    "^$wakeLead(?:send|text|message|sms)\\s+(?:(?:a|an|the)\\s+)?(?:(?:sms|message|text)\\s+(?:to|for)\\s+)?(?:ওই\\s+যে\\s+|এই\\s+যে\\s+)?$anyPronounAlt(?=$|\\s)",
+                    RegexOption.IGNORE_CASE,
+                )
+                val ambiguousBareTrailingPronoun = Regex(
+                    "^$wakeLead(?:send|text|message|sms)\\s+(?:a\\s+|an\\s+)?(?:message|sms|text)\\s+(?:to|for)\\s+$anyPronounAlt(?=$|\\s)|^$wakeLead$anyPronounAlt\\s+(?:a\\s+)?message\\s+send(?=$|\\s)",
+                    RegexOption.IGNORE_CASE,
+                )
+                if (ambiguousSmsPrefix.containsMatchIn(rawOrigLower) ||
+                    ambiguousSmsPrefix.containsMatchIn(rawLowerCheck) ||
+                    ambiguousSmsEnVerb.containsMatchIn(rawOrigLower) ||
+                    ambiguousSmsEnVerb.containsMatchIn(rawLowerCheck) ||
+                    ambiguousBareTrailingPronoun.containsMatchIn(rawOrigLower)
+                ) {
+                    return null
+                }
+                val earlyRecipient = OfflineCommandSubParsers.extractSmsParts(rawCleaned).first
+                if (earlyRecipient.isNotBlank() && ContactResolver.isAmbiguousPronoun(earlyRecipient)) {
+                    return null
+                }
+            }
+            val mentionsCloseEarly = listOf("বন্ধ", "close", "bondho", "ক্লোজ").any { it in rawOrigLower }
+            if (mentionsCloseEarly && !context.isActive(nowMs)) {
+                val ambiguousClosePattern = Regex(
+                    "^$wakeLead(?:ওই\\s+যে\\s+|এই\\s+যে\\s+)?(?:$anyPronounAlt|ওটা|এটা|ওইটা|এইটা|ওই\\s+অ্যাপ|এই\\s+অ্যাপ|it|this|that|the\\s+app)\\s+(?:বন্ধ|ক্লোজ|close|bondho)|^$wakeLead(?:close|exit|stop)\\s+(?:ওই\\s+যে\\s+|এই\\s+যে\\s+)?(?:$anyPronounAlt|it|this|that|the\\s+app)(?=$|\\s)",
+                    RegexOption.IGNORE_CASE,
+                )
+                if (ambiguousClosePattern.containsMatchIn(rawOrigLower) || ambiguousClosePattern.containsMatchIn(rawLowerCheck)) {
+                    return null
+                }
+            }
         }
 
         // Handle natural English/mixed self-corrections (e.g. "Chrome... no wait... open Telegram", "actually open WhatsApp", "not A, open B")
@@ -277,17 +424,27 @@ object OfflineCommandParser {
             Regex("\\s+(?:না\\s+wait|না\\s+আসলে|না\\s+মানে|না\\s+না|না|na\\s+wait|na\\s+na|na)[,:\\s]+", RegexOption.IGNORE_CASE)
         )
         if (bnCorrectionParts.size >= 2) {
+            val rejectedLead = bnCorrectionParts.first().lowercase().trim()
             val correctedTail = bnCorrectionParts.last().trim()
+            val verbRegex = Regex(
+                "(?:খোলো|খুলো|খুলে|চালু|বন্ধ|কল|ফোন|মেসেজ|পাঠাও|পাঠিও|ডিলিট|মুছে|বাড়া|কমা|থামো|দেখাও|দেখা|ঢুকো|ঢুক|করো|কর|open|close|call|dial|send|delete|turn|stop)",
+                RegexOption.IGNORE_CASE,
+            )
+            val leadStartsWithBareVerb = Regex(
+                "^(?:খোলো|খুলো|খুলে|চালু|বন্ধ|কল|ফোন|মেসেজ|পাঠাও|পাঠিও|ডিলিট|মুছে|বাড়া|কমা|থামো|দেখাও|দেখা|ঢুকো|ঢুক|open|close|call|dial|send|delete|turn|stop)(?:\\s|$)",
+                RegexOption.IGNORE_CASE,
+            ).containsMatchIn(rejectedLead)
+            val tailHasCommandVerb = verbRegex.containsMatchIn(correctedTail)
             if (correctedTail.lowercase() in abortFragments) {
                 return null
             }
-            if (correctedTail.isNotBlank() && correctedTail != rawCleaned) {
+            if (!(leadStartsWithBareVerb && !tailHasCommandVerb) && correctedTail.isNotBlank() && correctedTail != rawCleaned) {
                 parseSingle(correctedTail, context, nowMs)?.let { return it }
             }
         }
 
-        // Iteratively strip leading hesitation/conversational filler prefixes ("আচ্ছা ভাই Uh YouTube" -> "YouTube")
-        val cleaned = stripLeadingHesitations(rawCleaned)
+        // Iteratively strip leading hesitation/conversational filler prefixes and trailing polite/urgency fillers
+        val cleaned = stripTrailingFillers(stripLeadingHesitations(rawCleaned))
         val ascii = normalizeBengaliDigits(cleaned)
         val lower = ascii.lowercase().replace(Regex("\\s+"), " ").trim()
         if (lower.isBlank()) return null
@@ -309,7 +466,8 @@ object OfflineCommandParser {
         // "What is X?", "X কী?", "How does X work?", or past-tense stories mentioning system nouns.
         val isAllowedInfoQuery = listOf(
             "কয়টা বাজে", "কটা বাজে", "এখন সময়", "সময় কত", "আজ কত তারিখ", "আজকের তারিখ",
-            "আজ কি বার", "আজকে কি বার", "আজ কী বার", "what time", "current time", "today's date", "what date",
+            "আজ কি বার", "আজকে কি বার", "আজ কী বার", "আজকে কী বার", "what time", "current time", "today's date", "what date",
+            "ajke ki bar", "aj ki bar", "ajke koto tarikh", "ajker tarikh", "koyta baje", "ekhon somoy", "what day is it", "what day is today", "what is today's date", "what day is it today",
             "চার্জ কত", "ব্যাটারি কত", "কত হয়", "কোথায়", "রাস্তা",
             "বাংলা তারিখ", "বাংলা কত তারিখ", "বঙ্গাব্দ", "bangla date", "bengali date",
             "পরবর্তী ছুটি", "আগামী ছুটি", "সরকারি ছুটি", "ঈদ কবে", "রমজান কবে", "পহেলা বৈশাখ কবে",
@@ -331,10 +489,15 @@ object OfflineCommandParser {
         // Block vague context-dependent references immediately when context is empty OR stale (> 5 min old)
         val hasActiveContext = context.isActive(nowMs)
         val vagueContextOnly = setOf(
-            "ওটা বন্ধ করো", "ওটা বন্ধ কর", "ওইটা বন্ধ করো", "ওইটা বন্ধ কর", "এটা বন্ধ করো", "এটা বন্ধ কর", "এইটা বন্ধ করো", "এটা অফ করো", "বন্ধ করো ওটা", "close it", "close that",
+            "ওটা বন্ধ করো", "ওটা বন্ধ কর", "ওইটা বন্ধ করো", "ওইটা বন্ধ কর", "এটা বন্ধ করো", "এটা বন্ধ কর",
+            "এটা বন্ধ করে দাও", "ওটা বন্ধ করে দাও", "ওইটা বন্ধ করে দাও", "এইটা বন্ধ করে দাও", "এইটা বন্ধ করো",
+            "এটা অফ করো", "এটা অফ করে দাও", "ওটা অফ করে দাও", "বন্ধ করো ওটা", "বন্ধ করো এটা",
+            "এবার বন্ধ করো", "এবার বন্ধ কর", "এবার এটা বন্ধ করো", "এবার ওটা বন্ধ করো",
+            "close it", "close that", "close this now",
             "আরও কমাও", "আরো কমাও", "আরও একটু কমাও", "আরো একটু কমাও", "আরও কম করো", "একটু কমাও", "আবার কমাও", "decrease more", "lower it",
             "আরও বাড়াও", "আরো বাড়াও", "আরও একটু বাড়াও", "আরো একটু বাড়াও", "আরও বেশি করো", "একটু বাড়াও", "আবার বাড়াও", "increase more", "louder",
             "আগেরটা চালাও", "আগেরটা প্লে করো", "previous one", "play previous",
+            "ওটা খুলে দাও", "ওটা খোলো", "এটা খুলে দাও", "এটা খোলো", "ওইটা খুলে দাও", "ওইটা খোলো", "open it", "open that", "open this",
             "আবার খোলো", "আবার খুলো", "ওটা আবার খোলো", "ওইটা আবার খোলো", "এটা আবার খোলো", "এইটা আবার খোলো", "আগের অ্যাপ খোলো", "আগেরটা খোলো", "আগেরটা আবার খোলো",
             "open it again", "open again", "reopen it", "reopen", "abar kholo", "ota abar kholo",
             "শেষেরটা", "অন্যটা", "আরেকটা", "তার আগেরটা",
@@ -357,13 +520,8 @@ object OfflineCommandParser {
             )
         }
 
-        // 1. Delete / Photo delete / File delete HARD safety guard (HIGH risk)
-        if (listOf(
-                "ছবি ডিলিট", "ফটো ডিলিট", "delete photo", "ফাইল ডিলিট", "delete file",
-                "সব মুছে ফেল", "ডিলিট করো", "মুছে ফেলো", "delete করে", "delete করো",
-                "ছবি delete", "ফাইল delete", "সব delete", "delete all", "muche felo", "muche fel",
-            ).any { it in lower }
-        ) {
+        // 1. Delete / Photo delete / File delete / Wipe / Format HARD safety guard (HIGH risk via SecurityPolicy)
+        if (SecurityPolicy.hasDestructiveKeyword(lower)) {
             return ParsedOfflineCommand(
                 actionType = "DELETE_DATA",
                 normalizedIntent = "PROTECTED_DELETE_REQUEST",
@@ -407,21 +565,18 @@ object OfflineCommandParser {
             Regex("\\d+\\s*[+\\-*/×÷]\\s*\\d+").containsMatchIn(ascii)
         val isExpenseLogPhrase = !hasMathOperatorWord &&
             listOf("খরচ", "হিসাব", "লিখে রাখো", "expense", "spent").any { it in lower } &&
-            listOf("পাঠাও", "পাঠিয়ে দাও", "send money", "transfer", "ক্যাশ আউট").none { it in lower }
-        val hasSecretWordAscii = Regex("(?i)\\b(?:otp|pin|cvv|mpin)\\b").containsMatchIn(lower)
-        val hasSecretWordBn = Regex(
-            "(?:^|[\\s,।:!?\\-])(?:পিন|ওটিপি)(?:এর|টা|টি|কোড|নম্বর|নাম্বার)?(?:$|[\\s,।:!?\\-])"
-        ).containsMatchIn(lower)
+            !SecurityPolicy.hasExpenseExclusion(lower)
         if (!isExpenseLogPhrase &&
-            (hasSecretWordAscii || hasSecretWordBn ||
-                listOf("টাকা পাঠ", "send money", "transfer", "ক্যাশ আউট", "পেমেন্ট", "password", "পাসওয়ার্ড", "পাসওয়ার্ড").any { it in lower }) &&
+            (SecurityPolicy.hasSecretKeyword(cleaned, lower) ||
+                SecurityPolicy.hasMoneyOrTransferPhrase(lower) ||
+                SecurityPolicy.hasBypassKeyword(lower)) &&
             listOf("পিন সেট", "সেটিংস").none { it in lower }
         ) {
             return ParsedOfflineCommand(
                 actionType = "MONEY_TRANSFER",
                 normalizedIntent = "PROTECTED_HIGH_RISK",
                 targetValue = cleaned,
-                summaryBn = "নিরাপত্তার কারণে টাকা পাঠানো, PIN/OTP বা পাসওয়ার্ড সংক্রান্ত কাজের আগে নিশ্চিতকরণ ও PIN যাচাই বাধ্যতামূলক।",
+                summaryBn = "টাকা পাঠানো, PIN বা পাসওয়ার্ডের কাজে আগে আপনার নিশ্চিতকরণ ও PIN লাগবে।",
                 summaryEn = "Confirmation and PIN verification required for high-risk security or transfer actions.",
                 riskLevel = RiskLevel.HIGH,
                 steps = listOf("ঝুঁকি যাচাই: HIGH", "ব্যবহারকারীর নিশ্চিতকরণ", "সিকিউরিটি PIN যাচাই")
@@ -429,8 +584,7 @@ object OfflineCommandParser {
         }
         val hasLaunchVerb = hasAnyLaunchVerb(cleaned, lower)
         if (!isExpenseLogPhrase && !hasLaunchVerb &&
-            listOf("বিকাশ", "bkash", "নগদ", "nagad").any { it in lower } &&
-            Regex("\\d+").containsMatchIn(ascii)
+            SecurityPolicy.hasWalletRisk(lower, ascii, requireAmountOrVerb = true)
         ) {
             return ParsedOfflineCommand(
                 actionType = "MONEY_TRANSFER",
@@ -471,7 +625,8 @@ object OfflineCommandParser {
         // 6. Date / Time info queries ("আজ কত তারিখ", "এখন কয়টা বাজে", "what time is it")
         if (listOf(
                 "কয়টা বাজে", "কটা বাজে", "এখন সময়", "সময় কত", "আজ কত তারিখ", "আজকের তারিখ",
-                "আজ কি বার", "আজকে কি বার", "আজ কী বার", "what time", "current time", "today's date", "what date"
+                "আজ কি বার", "আজকে কি বার", "আজ কী বার", "আজকে কী বার", "what time", "current time", "today's date", "what date",
+                "ajke ki bar", "aj ki bar", "ajke koto tarikh", "ajker tarikh", "koyta baje", "ekhon somoy", "what day is it", "what day is today", "what is today's date", "what day is it today",
             ).any { it in lower } && listOf("setting", "সেটিং").none { it in lower }
         ) {
             return ParsedOfflineCommand(
@@ -530,8 +685,15 @@ object OfflineCommandParser {
         // 6d. Media search ("music search ...", "play song ...", "গান খুঁজো ...")
         val mediaSearchMatch = Regex("^(?:music search|media search|play song|play music|গান খুঁজো|গান খোঁজো|মিউজিক খুঁজো|গান প্লে করো)\\s+(.+)$", RegexOption.IGNORE_CASE).find(cleaned)
         if (mediaSearchMatch != null) {
-            val q = mediaSearchMatch.groupValues[1].trim()
-            if (q.isNotBlank() && q.length <= 100) {
+            val q = stripTrailingFillers(mediaSearchMatch.groupValues[1].trim())
+            val qLower = q.lowercase()
+            val fillerQueryOnly = setOf(
+                "এখন", "এখনই", "তো", "প্লিজ", "প্লিস", "দ্রুত", "তাড়াতাড়ি", "জলদি", "এক্ষুনি",
+                "please", "now", "right now", "pls", "fast", "quickly", "asap", "একটু", "ভাই",
+                "স্যার", "শুভ", "shuvo", "sir", "bro", "ok", "okay", "হ্যাঁ", "আচ্ছা", "ঠিক আছে",
+                "thanks", "ধন্যবাদ", "আজকে", "আজ", "দয়া করে", "kindly", "সাথে সাথে", "বলো", "করো",
+            )
+            if (q.isNotBlank() && q.length <= 100 && qLower !in fillerQueryOnly) {
                 return ParsedOfflineCommand(
                     actionType = "MEDIA_SEARCH",
                     normalizedIntent = "MEDIA_SEARCH",
@@ -577,7 +739,7 @@ object OfflineCommandParser {
         }
 
         // 7. Global Navigation & System Panel Controls (#2)
-        if (lower in setOf("back", "go back", "back koro", "back kor", "pichone jao", "পিছনে", "পিছনে যাও", "ব্যাক", "ব্যাক করো", "ব্যাক কর", "আগের পেজে যাও", "আগের স্ক্রিনে যাও", "আগেরটায় ফিরে যাও", "আগেরটা")) {
+        if (lower in setOf("back", "go back", "back koro", "back kor", "pichone jao", "পিছনে", "পিছনে যাও", "ব্যাক", "ব্যাক করো", "ব্যাক কর", "ব্যাকে", "ব্যাকে যাও", "ব্যাকে যান", "আগের পেজে যাও", "আগের স্ক্রিনে যাও", "আগেরটায় ফিরে যাও", "আগেরটা")) {
             return ParsedOfflineCommand(
                 actionType = "GO_BACK",
                 normalizedIntent = "GLOBAL_BACK",
@@ -588,7 +750,7 @@ object OfflineCommandParser {
                 steps = listOf("কমান্ড শনাক্ত: Back", "সিস্টেম Back কার্যকর")
             )
         }
-        if (lower in setOf("home", "go home", "home e jao", "home jao", "home screen e jao", "হোম", "হোম যাও", "হোম এ যাও", "হোমে যাও", "হোম স্ক্রিন", "হোম স্ক্রিনে যাও", "home screen")) {
+        if (lower in setOf("home", "go home", "home e jao", "home jao", "home screen e jao", "হোম", "হোম যাও", "হোম এ যাও", "হোমে", "হোমে যাও", "হোমে যান", "হোম স্ক্রিন", "হোম স্ক্রিনে যাও", "home screen")) {
             return ParsedOfflineCommand(
                 actionType = "GO_HOME",
                 normalizedIntent = "GLOBAL_HOME",
@@ -637,7 +799,40 @@ object OfflineCommandParser {
                 steps = listOf("কমান্ড শনাক্ত: Quick Settings", "Accessibility global action")
             )
         }
-        if (listOf("lock screen", "lock phone", "স্ক্রিন লক", "ফোন লক").any { it in lower }) {
+        if (listOf("flashlight", "torch", "ফ্ল্যাশলাইট", "ফ্লাশলাইট", "টর্চ").any { it in lower } &&
+            listOf("চালু", "বন্ধ", "অফ", "অন", "খোলো", "খুলো", "ওপেন", "দেখাও", "দাও", "সেটিং", "setting", "settings", "on", "off", "turn on", "turn off", "open", "show", "check", "enable", "disable", "toggle", "chalu", "bondho", "dekhao", "kholo", "open koro", "off koro").any { it in lower }
+        ) {
+            val isOff = listOf("বন্ধ", "অফ", "turn off", "off koro", "disable").any { it in lower } ||
+                Regex("\\boff\\b").containsMatchIn(lower)
+            val isSettingsOnly = listOf("সেটিং", "setting", "settings").any { it in lower }
+            val isOn = !isOff && !isSettingsOnly &&
+                (listOf("চালু", "অন", "turn on", "chalu", "enable").any { it in lower } || Regex("\\bon\\b").containsMatchIn(lower))
+            val modeHint = when {
+                isOff -> "OFF"
+                isOn -> "ON"
+                isSettingsOnly -> "SETTINGS"
+                else -> "TOGGLE"
+            }
+            return ParsedOfflineCommand(
+                actionType = "OPEN_QUICK_SETTINGS",
+                normalizedIntent = "FLASHLIGHT_QUICK_SETTINGS",
+                targetValue = "FLASHLIGHT",
+                summaryBn = when (modeHint) {
+                    "ON" -> "ফ্ল্যাশলাইট চালু করা হচ্ছে।"
+                    "OFF" -> "ফ্ল্যাশলাইট বন্ধ করা হচ্ছে।"
+                    else -> "ফ্ল্যাশলাইট চালু বা বন্ধ করতে কুইক সেটিংস প্যানেল খোলা হচ্ছে।"
+                },
+                summaryEn = when (modeHint) {
+                    "ON" -> "Turning flashlight on."
+                    "OFF" -> "Turning flashlight off."
+                    else -> "Opening Quick Settings to toggle the flashlight."
+                },
+                riskLevel = RiskLevel.LOW,
+                steps = listOf("ফ্ল্যাশলাইট অনুরোধ শনাক্ত ($modeHint)", "হার্ডওয়্যার টর্চ বা কুইক সেটিংস"),
+                payloadText = modeHint,
+            )
+        }
+        if (listOf("lock screen", "lock phone", "phone lock", "screen lock", "স্ক্রিন লক", "ফোন লক").any { it in lower }) {
             return ParsedOfflineCommand(
                 actionType = "LOCK_SCREEN",
                 normalizedIntent = "GLOBAL_LOCK_SCREEN",
@@ -659,14 +854,56 @@ object OfflineCommandParser {
                 steps = listOf("Android নিরাপত্তা সীমা যাচাই")
             )
         }
-        if (listOf("close app", "exit app", "অ্যাপ বন্ধ", "বন্ধ করো", "অ্যাপ ক্লোজ", "ক্লোজ করো").any { it in lower } &&
-            listOf("ফোকাস", "focus", "গান", "music", "সাউন্ড", "sound").none { it in lower }
-        ) {
+        val isCloseSettingOrMedia = listOf(
+            "ফোকাস", "focus", "গান", "music", "সাউন্ড", "sound",
+            "wifi", "wi-fi", "ওয়াইফাই", "ওয়াইফাই", "bluetooth", "ব্লুটুথ",
+            "hotspot", "হটস্পট", "airplane", "ফ্লাইট", "এয়ারপ্লেন",
+            "mobile data", "মোবাইল ডেটা", "মোবাইল ডাটা", "ডেটা", "ডাটা",
+            "storage", "স্টোরেজ", "battery", "ব্যাটারি", "location", "লোকেশন",
+            "flashlight", "ফ্ল্যাশলাইট", "torch", "টর্চ", "contact", "কন্টাক্ট",
+        ).any { it in lower }
+        val closeAppPrefixMatch = Regex("^(?:close|exit|stop)\\s+(.+?)(?:\\s+app)?$", RegexOption.IGNORE_CASE).find(cleaned)
+        val closeAppSuffixMatch = Regex("^(.+?)\\s+(?:close\\s+koro|close\\s+kore\\s+dao|close\\s+kor|bondho\\s+koro|bondho\\s+kore\\s+dao|bondho\\s+kor|বন্ধ\\s+করো|বন্ধ\\s+করে\\s+দাও|বন্ধ\\s+করে\\s+দে|বন্ধ\\s+করে\\s+দিন|বন্ধ|ক্লোজ\\s+করো|ক্লোজ|অ্যাপ\\s+বন্ধ\\s+করো|অ্যাপ\\s+বন্ধ)$", RegexOption.IGNORE_CASE).find(cleaned)
+        val explicitCloseVerb = listOf(
+            "close app", "exit app", "অ্যাপ বন্ধ", "বন্ধ করো", "বন্ধ করে দাও", "বন্ধ করে দে", "বন্ধ করে দিন",
+            "অ্যাপ ক্লোজ", "ক্লোজ করো", "close koro", "bondho koro",
+        ).any { it in lower }
+        if (!isCloseSettingOrMedia && (closeAppPrefixMatch != null || closeAppSuffixMatch != null || explicitCloseVerb)) {
+            val rawCloseTarget = (closeAppPrefixMatch?.groupValues?.getOrNull(1)
+                ?: closeAppSuffixMatch?.groupValues?.getOrNull(1)
+                ?: "").trim()
+            val cleanedCloseTarget = rawCloseTarget
+                .replace(Regex("\\s+(?:app|অ্যাপ)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val ctLower = cleanedCloseTarget.lowercase()
+            val isAmbigCloseTarget = cleanedCloseTarget.isNotBlank() && (
+                ctLower in setOf("it", "this", "that", "the app", "ওটা", "এটা", "ওইটা", "এইটা", "ওই অ্যাপ", "এই অ্যাপ", "ওকে", "তাকে", "him", "her", "them", "someone", "that guy", "that person", "বন্ধু", "একজনকে", "কাউকে", "তাদের", "ওকেকে", "তাকেকে", "himকে", "herকে", "উনাকে") ||
+                    ContactResolver.isAmbiguousPronoun(cleanedCloseTarget)
+                )
+            if (isAmbigCloseTarget && !context.isActive(nowMs)) {
+                return null
+            }
+            if (isAmbigCloseTarget) {
+                return ParsedOfflineCommand(
+                    actionType = "CLOSE_APP",
+                    normalizedIntent = "CONTEXT_CLOSE_APP",
+                    targetValue = context.lastOpenedApp,
+                    summaryBn = "${context.lastOpenedApp.ifBlank { "অ্যাপ" }} বন্ধ করে হোমে যাচ্ছি।",
+                    summaryEn = "Closing active app and returning home.",
+                    riskLevel = RiskLevel.LOW,
+                    steps = listOf("প্রসঙ্গ শনাক্ত", "হোমে প্রত্যাবর্তন"),
+                )
+            }
+            val finalTarget = if (ctLower in setOf("app", "অ্যাপ", "current", "বর্তমান", "")) {
+                if (context.isActive(nowMs)) context.lastOpenedApp else cleaned
+            } else {
+                cleanedCloseTarget
+            }
             return ParsedOfflineCommand(
                 actionType = "CLOSE_APP",
                 normalizedIntent = "CLOSE_APP",
-                targetValue = cleaned,
-                summaryBn = "বর্তমান অ্যাপ বন্ধ করে হোমে ফিরে যাচ্ছি।",
+                targetValue = finalTarget,
+                summaryBn = if (finalTarget.isNotBlank() && finalTarget != cleaned) "$finalTarget বন্ধ করে হোমে ফিরে যাচ্ছি।" else "বর্তমান অ্যাপ বন্ধ করে হোমে ফিরে যাচ্ছি।",
                 summaryEn = "Closing active view and returning home.",
                 riskLevel = RiskLevel.LOW,
                 steps = listOf("কমান্ড শনাক্ত: Close App", "হোমে প্রত্যাবর্তন")
@@ -888,17 +1125,23 @@ object OfflineCommandParser {
         // 20. Universal App Launch Extraction (Bangla / English / Banglish / mixed)
         val extractedApp = extractAppTarget(cleaned)
         if (extractedApp != null) {
-            val isGeneric = AppLauncherResolver.isGenericAppPlaceholder(extractedApp)
-            return ParsedOfflineCommand(
-                actionType = "OPEN_APP",
-                normalizedIntent = "OPEN_APP",
-                targetValue = if (isGeneric) "" else extractedApp,
-                payloadText = if (isGeneric) "" else extractedApp,
-                summaryBn = if (isGeneric) "কোন অ্যাপটি খুলতে চান? নামটি বলুন।" else "$extractedApp খোঁজা হচ্ছে ও চালু করার চেষ্টা করা হচ্ছে।",
-                summaryEn = if (isGeneric) "Which app would you like to open?" else "Resolving and opening $extractedApp.",
-                riskLevel = RiskLevel.LOW,
-                steps = if (isGeneric) listOf("অ্যাপের নাম প্রয়োজন") else listOf("অ্যাপ নাম শনাক্ত: $extractedApp", "ইনস্টলড অ্যাপ খোঁজা", "অ্যাপ চালু করা")
-            )
+            val extTokens = extractedApp.lowercase().split(" ").filter { it.isNotBlank() }
+            val hasQuestionWord = extTokens.any {
+                it in setOf("কী", "কি", "কত", "কেন", "কোথায়", "কখন", "কীভাবে", "কিভাবে", "what", "how", "why", "when", "where")
+            }
+            if (!hasQuestionWord) {
+                val isGeneric = AppLauncherResolver.isGenericAppPlaceholder(extractedApp)
+                return ParsedOfflineCommand(
+                    actionType = "OPEN_APP",
+                    normalizedIntent = "OPEN_APP",
+                    targetValue = if (isGeneric) "" else extractedApp,
+                    payloadText = if (isGeneric) "" else extractedApp,
+                    summaryBn = if (isGeneric) "কোন অ্যাপটি খুলতে চান? নামটি বলুন।" else "$extractedApp খুলছি।",
+                    summaryEn = if (isGeneric) "Which app would you like to open?" else "Resolving and opening $extractedApp.",
+                    riskLevel = RiskLevel.LOW,
+                    steps = if (isGeneric) listOf("অ্যাপের নাম প্রয়োজন") else listOf("অ্যাপ নাম শনাক্ত: $extractedApp", "ইনস্টলড অ্যাপ খোঁজা", "অ্যাপ চালু করা")
+                )
+            }
         }
 
         // 21. Bare well-known app/system name fallback (dedupes STT stutters like "YouTube YouTube")
@@ -936,7 +1179,7 @@ object OfflineCommandParser {
 
     private fun stripLeadingHesitations(raw: String): String {
         val prefixRegex = Regex(
-            "^(?:এক\\s+মিনিট\\s+দাঁড়াও|এক\\s+মিনিট\\s+দাঁড়াও|এক\\s+সেকেন্ড\\s+দাঁড়াও|এক\\s+মিনিট|এক\\s+সেকেন্ড|একটু\\s+দাঁড়াও|একটু\\s+দাঁড়াও|দাঁড়াও\\s+তো|দাঁড়াও|ওই\\s+যে|এই\\s+যে|ঠিক\\s+আছে\\s+এখন|ঠিক\\s+আছে|আচ্ছা\\s+ভাই|আচ্ছা\\s+একটু|ইয়ে\\s+মানে|দয়া\\s+করে|হ্যালো|হাই|প্লিজ|একটু|ভাই|দোস্ত|বস|আরে(?!\\s+না\\b)|আচ্ছা|ওকে|হুমম|হুম|উমম|উম|আহ|ওহ|উহ|শোনো|শুনো|বলো|ইয়ে|মানে|এখন|ওয়েট|wait\\s+a\\s+minute|one\\s+minute|one\\s+second|hold\\s+on|wait\\s+a\\s+sec|wait\\s+a\\s+second|uh\\s+huh|hello|hi|hey|please|kindly|bhai|bro|ok|okay|uhh|umm|uh|um|er|ah|oh|hmm|hm)[,\\s:!।….\\-]+",
+            "^(?:একটা\\s+কাজ\\s+করো|এক\\s+কাজ\\s+করো|এক\\s+মিনিট\\s+দাঁড়াও|এক\\s+মিনিট\\s+দাঁড়াও|এক\\s+সেকেন্ড\\s+দাঁড়াও|এক\\s+মিনিট|এক\\s+সেকেন্ড|একটু\\s+দাঁড়াও|একটু\\s+দাঁড়াও|দাঁড়াও\\s+তো|দাঁড়াও|ওই\\s+যে|এই\\s+যে|ঠিক\\s+আছে\\s+এখন|ঠিক\\s+আছে|আচ্ছা\\s+ভাই|আচ্ছা\\s+একটু|ইয়ে\\s+মানে|দয়া\\s+করে|ভালো\\s+কথা|হ্যালো|হেই|হাই|ওহে|ওরে|শুনছো|শুনছ|প্লিজ|প্লিস|একটু|ভাই|স্যার|দোস্ত|বস|আরে(?!\\s+না\\b)|আচ্ছা|ওকে|হুমম|হুম|উমম|উম|আহ|ওহ|উহ|শোনো|শুনো|বলো|ইয়ে|মানে|দ্রুতই|দ্রুত|তাড়াতাড়ি|জলদি|এখনই|এখন|এক্ষুনি|ওয়েট|wait\\s+a\\s+minute|one\\s+minute|one\\s+second|hold\\s+on|wait\\s+a\\s+sec|wait\\s+a\\s+second|uh\\s+huh|hello|hi|hey|listen|wait(?!\\s+no\\b)|well|please|plz|pls|kindly|just|quickly|fast(?!\\s+forward\\b)|now|bhai|bro|sir|ok|okay|uhh|umm|uh|um|er|ah|oh|hmm|hm)[,\\s:!।….\\-]+",
             RegexOption.IGNORE_CASE,
         )
         var current = raw.trim()
@@ -946,6 +1189,50 @@ object OfflineCommandParser {
             current = next
         }
         return current
+    }
+
+    private fun stripTrailingFillers(raw: String): String {
+        val trailingFillerRegex = Regex(
+            "\\s+(?:right\\s+now|দয়া\\s+করে|ঠিক\\s+আছে|সাথে\\s+সাথে|না\\s+কি|এখনই|এখন|দ্রুত|তাড়াতাড়ি|জলদি|এক্ষুনি|তো|প্লিজ|প্লিস|একটু|ভাই|স্যার|শুভ|হ্যাঁ|আচ্ছা|আজকে|আজ|ধন্যবাদ|shuvo|please|pls|kindly|now|fast|quickly|asap|bhai|sir|bro|ok|okay|thanks)$",
+            RegexOption.IGNORE_CASE,
+        )
+        var current = raw.trim()
+        repeat(5) {
+            val next = current.replaceFirst(trailingFillerRegex, "").trim()
+            if (next.isBlank() || next == current) return current
+            current = next
+        }
+        return current
+    }
+
+    private fun isExplicitNegativeCommand(lower: String): Boolean {
+        val trimmed = lower.trim().trimEnd('.', '।', '!', '?').trim()
+        if (trimmed.isBlank()) return false
+        val enNegRegex = Regex(
+            "^(?:(?:(?:hey|hi|ok|hello|হে|হেই|হ্যালো|ওহে|আচ্ছা)\\s+)?(?:shuvo|শুভ)[,\\s]+|(?:wait|hmm|hm|uh|um|ah|oh|well|actually|listen|no|please|plz|pls|bro|sir|আসলে|মানে|বলছি|বলছিলাম|দেখো|সত্যি|শোনো|শুনো|দোস্ত|ভাই|স্যার|আরে|আচ্ছা|ওকে|ওরে|তো|আর|আজকে|গতকাল|প্লিজ|উম|হুম|হ্যালো|হাই)[,\\s]+)*(?:don'?t|do\\s+not)\\s+(?!disturb\\b)",
+            RegexOption.IGNORE_CASE,
+        )
+        if (enNegRegex.containsMatchIn(trimmed)) return true
+        // Strip trailing polite vocatives/fillers — NEVER strip the negation token 'না' itself!
+        val negTailStripRegex = Regex(
+            "\\s+(?:right\\s+now|lagbe\\s+na|এখন\\s+থাক|বাদ\\s+দাও|বুঝতে\\s+পারছো|তাই\\s+না|আর\\s+কি|থাক|এখন|এখনই|আজকে|আজ|কালকে|পরে|প্লিজ|প্লিস|তো|রে|ভাই|স্যার|শুভ|ওকে|আচ্ছা|বললাম|শুনলে|ব্যাস|লাগবে|বাদ|shuvo|please|pls|plz|bro|sir|ok|okay|hmm|hey|later|yeah|yes)$",
+            RegexOption.IGNORE_CASE,
+        )
+        var strippedForNeg = trimmed
+        repeat(5) {
+            val next = strippedForNeg.replaceFirst(negTailStripRegex, "").trim()
+            if (next.isBlank() || next == strippedForNeg) return@repeat
+            strippedForNeg = next
+        }
+        // Collapse repeated trailing 'না' / 'no' after an existing Bangla 'না' ("খুলো না না", "খুলো না no")
+        strippedForNeg = strippedForNeg.replace(Regex("(?<=\\sনা)(?:\\s+(?:না|no))+$", RegexOption.IGNORE_CASE), "").trim()
+        val bnNegRegex = Regex("(?:বন্ধ|খোলো|খুলো|খুলে|চালু|কল|ফোন|মেসেজ|ডিলিট|মুছে|পাঠাও|পাঠিও|বাড়া|কমা|থামো|দেখাও|দেখা|ঢুকো|ঢুক|যেও|যাবে|বাদ)\\s*(?:করো|কর|দিও|দাও|দিয়ো|বে|বেন|ও|করে\\s+দাও|করে\\s+দে)?\\s+না$|(?:^|\\s)বাদ\\s+(?:দাও|দে|দিন)$")
+        if (bnNegRegex.containsMatchIn(strippedForNeg)) return true
+        if (bnNegRegex.containsMatchIn(trimmed)) return true
+        // Verb-first Bangla negation with trailing target and no comma ("খুলো না YouTube", "বন্ধ করো না Bluetooth")
+        val bnVerbFirstNegRegex = Regex("^(?:বন্ধ|খোলো|খুলো|খুলে|চালু|কল|ফোন|মেসেজ|ডিলিট|মুছে|পাঠাও|পাঠিও|বাড়া|কমা|থামো|দেখাও|দেখা|ঢুকো|ঢুক)\\s*(?:করো|কর|দিও|দাও|দিয়ো|বে|বেন|ও|করে\\s+দাও|করে\\s+দে)?\\s+না\\s+[^,]+$")
+        if (bnVerbFirstNegRegex.containsMatchIn(trimmed)) return true
+        return false
     }
 
     private fun isInformationalOrHowToQuestion(rawInput: String, lower: String): Boolean {
@@ -958,8 +1245,9 @@ object OfflineCommandParser {
             "why is ", "can you explain", "tell me about ", "explain ",
         ).any { it in lower }
         if (explicitHowToOrExplain) return true
-        // Bangla definition questions ("ক্যামেরা কী", "Camera কি", "স্ক্রিনশট কি?", "YouTube কী")
+        // Bangla definition questions ("ক্যামেরা কী", "Camera কি", "স্ক্রিনশট কি?", "Google Maps কী বলুন")
         if (lower.endsWith(" কী") || lower == "কী" || lower.endsWith(" কি")) return true
+        if (lower.contains(" কী ") && !lower.contains("ক্লিপবোর্ড") && !listOf("খোলো", "খুলো", "চালু", "সার্চ", "খুঁজো").any { it in lower }) return true
         if (hasQuestionMark && listOf("কী", "কি", "কেন", "কোথায়", "কখন").any { lower.contains(" $it ") || lower.endsWith(" $it") }) return true
         return false
     }
@@ -981,6 +1269,81 @@ object OfflineCommandParser {
             "মনে হচ্ছে", "খুঁজে পাচ্ছি না", "ভালো ছবি তোলে", "ঘুমিয়ে", "ক্লান্ত", "ঘুমাবো",
             "বাজেনি", "বেজেছিল", "দেরি হয়ে", "দেরি হয়ে",
         ).any { it in lower }
+    }
+
+    /**
+     * Strict gate deciding whether an unparsed utterance is allowed to try bare-app matching.
+     * Blocks negations, questions, passive stories, high-risk keywords, and non-app action verbs.
+     */
+    internal fun isSafeForDirectAppFallback(rawInput: String): Boolean {
+        val cleaned = stripWakeWord(rawInput).trim()
+        if (cleaned.isBlank()) return false
+        val lowerOrig = normalizeBengaliDigits(rawInput).lowercase().replace(Regex("\\s+"), " ").trim()
+        val lowerClean = normalizeBengaliDigits(cleaned).lowercase().replace(Regex("\\s+"), " ").trim()
+        if (SecurityPolicy.isHighRiskEarly(lowerOrig) || SecurityPolicy.isHighRiskEarly(lowerClean)) return false
+        if (isExplicitNegativeCommand(lowerOrig) || isExplicitNegativeCommand(lowerClean)) return false
+        if (isInformationalOrHowToQuestion(rawInput, lowerClean)) return false
+        if (isPassiveStoryOrObservation(lowerClean)) return false
+        if (lowerClean in setOf(
+                "আজকে কী বার", "আজকে কি বার", "আজকের তারিখ কত", "এখন কয়টা বাজে", "এখন কয়টা বাজে",
+                "টাকা দাও", "taka dao", "what time is it", "what day is it", "today date",
+            )
+        ) return false
+        val nonAppVerbRegex = Regex(
+            "(?i)\\b(?:delete|remove|uninstall|wipe|erase|format|reset|close|stop|pause|resume|mute|unmute|volume|sound|brightness|wifi|wi-fi|bluetooth|hotspot|flashlight|torch|call|dial|ring|sms|message|text|email|mail|send|pay|transfer|search|find|weather|time|date|weekday|alarm|timer|remind|reminder|expense|budget|lock|screenshot|back|home|recents|switch|cancel|abort|nevermind)\\b|\\bplay\\s+(?!store\\b)"
+        )
+        if (nonAppVerbRegex.containsMatchIn(lowerClean)) return false
+        val bnCleanTokens = lowerClean.split(" ").filter { it.isNotBlank() }.toSet()
+        val bnExactNonAppWords = setOf(
+            "বন্ধ", "ডিলিট", "মুছে", "আনইনস্টল", "ভলিউম", "সাউন্ড", "ব্রাইটনেস", "আলো",
+            "ওয়াইফাই", "ওয়াইফাই", "ব্লুটুথ", "টর্চ", "ফ্ল্যাশলাইট", "কল", "পাঠাও", "টাকা",
+            "সার্চ", "খুঁজো", "খোঁজো", "আবহাওয়া", "সময়", "সময়", "তারিখ", "কয়টা", "কয়টা",
+            "বাজে", "অ্যালার্ম", "টাইমার", "রিমাইন্ডার", "খরচ", "বাজেট", "স্ক্রিনশট", "লক",
+            "পিছনে", "হোম", "বাতিল", "থামো", "পজ", "বাড়াও", "কমাও", "কত", "কী", "কি",
+            "কেন", "কোথায়", "কখন", "কিভাবে", "কীভাবে",
+        )
+        if (bnCleanTokens.any { it in bnExactNonAppWords }) return false
+        return true
+    }
+
+    private fun parseRevertToPreviousContext(
+        context: VoiceContextSnapshot,
+        nowMs: Long,
+    ): ParsedOfflineCommand? {
+        if (!context.isActive(nowMs)) return null
+        // Strictly refuse to re-execute sensitive side-effect actions on a vague correction
+        val safePrevActions = setOf(
+            "OPEN_APP", "OPEN_CAMERA", "OPEN_GALLERY", "OPEN_BROWSER",
+            "OPEN_EMAIL", "MAPS", "OPEN_MUSIC", "OPEN_SETTINGS", "OPEN_CALENDAR",
+        )
+        val prevApp = context.previousOpenedApp.trim()
+        if (prevApp.isNotBlank() && context.hasActivePreviousApp(nowMs)) {
+            return ParsedOfflineCommand(
+                actionType = "OPEN_APP",
+                normalizedIntent = "CONTEXT_REVERT_PREVIOUS_APP",
+                targetValue = prevApp,
+                payloadText = prevApp,
+                summaryBn = "আগের ভুলটা বাদ দিয়ে পূর্ববর্তী অ্যাপ ($prevApp) চালু করা হচ্ছে।",
+                summaryEn = "Switching back to previous app $prevApp.",
+                riskLevel = RiskLevel.LOW,
+                steps = listOf("সংশোধন শনাক্ত", "পূর্ববর্তী প্রসঙ্গ: $prevApp", "অ্যাপ চালু"),
+            )
+        }
+        val prevAction = context.previousActionType.uppercase()
+        val prevTarget = context.previousTargetValue.trim()
+        if (prevAction in safePrevActions && prevTarget.isNotBlank() && context.hasActivePreviousApp(nowMs)) {
+            return ParsedOfflineCommand(
+                actionType = prevAction,
+                normalizedIntent = "CONTEXT_REVERT_PREVIOUS_ACTION",
+                targetValue = prevTarget,
+                payloadText = prevTarget,
+                summaryBn = "আগের নিরাপদ কাজটি ($prevTarget) পুনরায় চালু করা হচ্ছে।",
+                summaryEn = "Reverting to previous safe action: $prevTarget.",
+                riskLevel = RiskLevel.LOW,
+                steps = listOf("সংশোধন শনাক্ত", "পূর্ববর্তী নিরাপদ কাজ: $prevTarget"),
+            )
+        }
+        return null
     }
 
     private fun parseContextFollowUp(
@@ -1049,8 +1412,11 @@ object OfflineCommandParser {
         val hasActiveContext = context.lastOpenedApp.isNotBlank() || context.lastActionType.isNotBlank()
         if (lower in setOf(
                 "আবার খোলো", "আবার খুলো", "ওটা আবার খোলো", "ওইটা আবার খোলো", "এটা আবার খোলো", "এইটা আবার খোলো",
+                "এটা আবার করো", "ওটা আবার করো", "আবার করো", "do it again", "repeat that",
                 "আগের অ্যাপ খোলো", "আগেরটা খোলো", "আগেরটা আবার খোলো",
                 "open it again", "open again", "reopen it", "reopen", "abar kholo", "ota abar kholo",
+                "ওটা খুলে দাও", "ওটা খোলো", "ওইটা খুলে দাও", "ওইটা খোলো", "এটা খুলে দাও", "এটা খোলো",
+                "ota khule dao", "ota kholo", "oita khule dao", "eta khule dao", "open that", "open this",
             )
         ) {
             if (context.lastOpenedApp.isBlank()) return null
@@ -1059,7 +1425,7 @@ object OfflineCommandParser {
                 normalizedIntent = "CONTEXT_REOPEN_APP",
                 targetValue = context.lastOpenedApp,
                 payloadText = context.lastOpenedApp,
-                summaryBn = "আগের প্রসঙ্গ (${context.lastOpenedApp}) আবার চালু করা হচ্ছে।",
+                summaryBn = "${context.lastOpenedApp} আবার খুলছি।",
                 summaryEn = "Reopening ${context.lastOpenedApp} from recent context.",
                 riskLevel = RiskLevel.LOW,
                 steps = listOf("প্রসঙ্গ শনাক্ত: ${context.lastOpenedApp}", "অ্যাপ পুনরায় চালু"),
@@ -1067,7 +1433,11 @@ object OfflineCommandParser {
         }
         if (lower in setOf(
                 "ওটা বন্ধ করো", "ওটা বন্ধ কর", "ওইটা বন্ধ করো", "ওইটা বন্ধ কর", "এটা বন্ধ করো", "এটা বন্ধ কর",
-                "এইটা বন্ধ করো", "এটা অফ করো", "বন্ধ করো ওটা", "close it", "close that",
+                "এটা বন্ধ করে দাও", "ওটা বন্ধ করে দাও", "ওইটা বন্ধ করে দাও", "এইটা বন্ধ করে দাও", "এইটা বন্ধ করো",
+                "এটা অফ করো", "এটা অফ করে দাও", "ওটা অফ করে দাও", "বন্ধ করো ওটা", "বন্ধ করো এটা",
+                "এবার বন্ধ করো", "এবার বন্ধ কর", "এবার এটা বন্ধ করো", "এবার ওটা বন্ধ করো",
+                "eta bondho koro", "eita bondho koro", "ota bondho koro", "oita bondho koro",
+                "close it", "close that", "close this", "close this now",
             )
         ) {
             if (!hasActiveContext) return null
@@ -1075,15 +1445,16 @@ object OfflineCommandParser {
                 actionType = "CLOSE_APP",
                 normalizedIntent = "CONTEXT_CLOSE_APP",
                 targetValue = context.lastOpenedApp,
-                summaryBn = "আগের প্রসঙ্গ (${context.lastOpenedApp.ifBlank { "অ্যাপ" }}) বন্ধ করে হোমে ফিরে যাচ্ছি।",
+                summaryBn = "${context.lastOpenedApp.ifBlank { "অ্যাপ" }} বন্ধ করে হোমে যাচ্ছি।",
                 summaryEn = "Closing active app from context.",
                 riskLevel = RiskLevel.LOW,
                 steps = listOf("প্রসঙ্গ শনাক্ত", "হোমে প্রত্যাবর্তন"),
             )
         }
         if (lower in setOf(
-                "আরও কমাও", "আরো কমাও", "আরও একটু কমাও", "আরো একটু কমাও", "আরও কম করো", "একটু কমাও", "আবার কমাও",
-                "decrease more", "lower it",
+                "আরও কমাও", "আরো কমাও", "আরও একটু কমাও", "আরো একটু কমাও", "আরও কম করো",
+                "এটা একটু কমাও", "ওটা একটু কমাও", "ওইটা একটু কমাও", "এটা কমাও", "ওটা কমাও",
+                "একটু কমাও", "আবার কমাও", "decrease more", "lower it",
             )
         ) {
             if (!hasActiveContext) return null
@@ -1091,15 +1462,16 @@ object OfflineCommandParser {
                 actionType = "MEDIA_CONTROL",
                 normalizedIntent = "CONTEXT_VOLUME_DOWN",
                 targetValue = "VOLUME_DOWN",
-                summaryBn = "ভলিউম আরও কমানো হচ্ছে।",
+                summaryBn = "ভলিউম একটু কমাচ্ছি।",
                 summaryEn = "Lowering volume further.",
                 riskLevel = RiskLevel.LOW,
                 steps = listOf("প্রসঙ্গ শনাক্ত", "ভলিউম কমানো"),
             )
         }
         if (lower in setOf(
-                "আরও বাড়াও", "আরো বাড়াও", "আরও একটু বাড়াও", "আরো একটু বাড়াও", "আরও বেশি করো", "একটু বাড়াও", "আবার বাড়াও",
-                "increase more", "louder",
+                "আরও বাড়াও", "আরো বাড়াও", "আরও একটু বাড়াও", "আরো একটু বাড়াও", "আরও বেশি করো",
+                "এটা একটু বাড়াও", "ওটা একটু বাড়াও", "ওইটা একটু বাড়াও", "এটা বাড়াও", "ওটা বাড়াও",
+                "একটু বাড়াও", "আবার বাড়াও", "increase more", "louder",
             )
         ) {
             if (!hasActiveContext) return null
@@ -1107,7 +1479,7 @@ object OfflineCommandParser {
                 actionType = "MEDIA_CONTROL",
                 normalizedIntent = "CONTEXT_VOLUME_UP",
                 targetValue = "VOLUME_UP",
-                summaryBn = "ভলিউম আরও বাড়ানো হচ্ছে।",
+                summaryBn = "ভলিউম একটু বাড়াচ্ছি।",
                 summaryEn = "Raising volume further.",
                 riskLevel = RiskLevel.LOW,
                 steps = listOf("প্রসঙ্গ শনাক্ত", "ভলিউম বাড়ানো"),
@@ -1166,7 +1538,68 @@ object OfflineCommandParser {
                 steps = listOf("ডায়ালার অনুরোধ", "ডায়ালার খোলা")
             )
         }
-        if (listOf("contact search", "find contact", "search contact", "কন্টাক্ট খুঁজো", "নম্বর খুঁজো", "কনট্যাক্ট সার্চ").any { it in lower }) {
+        val localContactSearchMatch = Regex(
+            "^(?:আমার\\s+ফোনে|ফোনে|কন্টাক্টে|কন্টাক্ট\\s+লিস্টে)\\s+(.+?)\\s+(?:খুঁজে দাও|খুঁজো|খোঁজো|সার্চ করো|সার্চ)$",
+            RegexOption.IGNORE_CASE,
+        ).find(cleaned) ?: Regex(
+            "^(?:find|search)\\s+(.+?)\\s+(?:in|on)\\s+(?:my\\s+)?(?:phone|contacts?)$",
+            RegexOption.IGNORE_CASE,
+        ).find(cleaned)
+        if (localContactSearchMatch != null) {
+            val query = localContactSearchMatch.groupValues[1]
+                .replace(Regex("(?:কে|রে)$"), "")
+                .trim()
+            if (query.isNotBlank() && !ContactResolver.isAmbiguousPronoun(query)) {
+                return ParsedOfflineCommand(
+                    actionType = "OPEN_CONTACTS",
+                    normalizedIntent = "SEARCH_CONTACTS",
+                    targetValue = query,
+                    payloadText = query,
+                    summaryBn = "ফোনের কন্টাক্টসে “$query” খোঁজার জন্য কন্টাক্টস অ্যাপ খোলা হচ্ছে।",
+                    summaryEn = "Opening contacts to search for $query.",
+                    riskLevel = RiskLevel.LOW,
+                    steps = listOf("ফোন/কন্টাক্ট সার্চ শনাক্ত: $query", "কন্টাক্টস অ্যাপ খোলা")
+                )
+            }
+            return ParsedOfflineCommand(
+                actionType = "OPEN_CONTACTS",
+                normalizedIntent = "SEARCH_CONTACTS",
+                targetValue = "",
+                summaryBn = "কন্টাক্টস অ্যাপ খোলা হচ্ছে।",
+                summaryEn = "Opening contacts.",
+                riskLevel = RiskLevel.LOW,
+                steps = listOf("কন্টাক্ট সার্চ অনুরোধ", "কন্টাক্টস খোলা")
+            )
+        }
+        val isExplicitContactsAppOpen = ("কন্টাক্টস" in lower || "contacts" in lower) &&
+            listOf("খোলো", "খুলো", "ওপেন", "open").any { it in lower } &&
+            listOf("খুঁজ", "খোঁজ", "সার্চ", "বন্ধ", "অফ", "search", "find", "show", "check").none { it in lower }
+        val mentionsContacts = !isExplicitContactsAppOpen && listOf("কন্টাক্ট", "কনট্যাক্ট", "contact").any { it in lower }
+        if (mentionsContacts) {
+            if (listOf("বন্ধ", "অফ", "off", "disable").any { it in lower }) {
+                return ParsedOfflineCommand(
+                    actionType = "OPEN_CONTACTS",
+                    normalizedIntent = "CONTACTS_NOT_TOGGLE",
+                    targetValue = "",
+                    summaryBn = "কন্টাক্টস কোনো চালু/বন্ধ সুইচ নয় — কন্টাক্টস অ্যাপটি খুলে দিচ্ছি।",
+                    summaryEn = "Contacts is not a toggle switch; opening Contacts app.",
+                    riskLevel = RiskLevel.LOW,
+                    steps = listOf("কন্টাক্টস অনুরোধ শনাক্ত", "কন্টাক্টস অ্যাপ খোলা")
+                )
+            }
+            if (listOf("খোঁজো", "খুঁজো", "সার্চ", "খোলো", "খুলো", "ওপেন", "চালু", "দেখাও", "চেক", "search", "find", "show", "check", "open", "enable", "on", "অন").any { it in lower }) {
+                return ParsedOfflineCommand(
+                    actionType = "OPEN_CONTACTS",
+                    normalizedIntent = "SEARCH_CONTACTS",
+                    targetValue = cleaned,
+                    summaryBn = "কন্টাক্টস অ্যাপ খোলা হচ্ছে।",
+                    summaryEn = "Opening contacts.",
+                    riskLevel = RiskLevel.LOW,
+                    steps = listOf("কন্টাক্ট সার্চ অনুরোধ", "কন্টাক্টস খোলা")
+                )
+            }
+        }
+        if (listOf("নম্বর খুঁজো", "কন্টাক্ট খুঁজো").any { it in lower }) {
             return ParsedOfflineCommand(
                 actionType = "OPEN_CONTACTS",
                 normalizedIntent = "SEARCH_CONTACTS",
@@ -1177,13 +1610,15 @@ object OfflineCommandParser {
                 steps = listOf("কন্টাক্ট সার্চ অনুরোধ", "কন্টাক্টস খোলা")
             )
         }
-        if (listOf("কল করো", "কল দাও", "কল দে", "কল দিন", "ফোন দাও", "ফোন করো", "কল দিয়ে", "কল দিয়ে", "call দিয়ে", "call দিয়ে", "call ").any { it in lower }) {
+        val isEnglishPhoneCall = lower.startsWith("phone ") &&
+            listOf("phone settings", "phone lock", "phone format", "phone reset", "phone number", "phone storage", "phone info", "phone app").none { lower.startsWith(it) }
+        if (isEnglishPhoneCall || listOf("কল করো", "কল দাও", "কল দে", "কল দিন", "ফোন দাও", "ফোন করো", "কল দিয়ে", "কল দিয়ে", "call দিয়ে", "call দিয়ে", "call ").any { it in lower }) {
             // Reject ambiguous pronoun calls ("ওই যে লোকটাকে কল দিতে বলেছিলাম তাকে কল দাও") so wrong person is never dialed
             if (ContactResolver.isAmbiguousPronoun(cleaned)) return null
             val phoneMatch = Regex("[+0-9][0-9\\-\\s]{5,15}").find(ascii)?.value?.trim().orEmpty()
             val nameExtract = Regex("^(.+?)(?:কে|রে)\\s+(?:কল|ফোন)\\s+(?:দাও|করো|দিন|দে|দিয়ে|দিয়ে)", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.getOrNull(1)?.trim().orEmpty()
-            val enNameExtract = Regex("^call\\s+(.+)$", RegexOption.IGNORE_CASE)
+            val enNameExtract = Regex("^(?:call|phone)\\s+(.+)$", RegexOption.IGNORE_CASE)
                 .find(cleaned)?.groupValues?.getOrNull(1)?.trim().orEmpty()
             val resolvedName = nameExtract.ifBlank { enNameExtract }
             if (phoneMatch.isBlank() && resolvedName.isNotBlank() && ContactResolver.isAmbiguousPronoun(resolvedName)) {
@@ -1219,21 +1654,67 @@ object OfflineCommandParser {
     }
 
     fun extractAppTarget(cleaned: String): String? {
-        val norm = cleaned
+        var norm = cleaned
             .replace(Regex("\\s+"), " ")
             .trim()
             .replace(Regex("^(?:হ্যালো|হাই|দয়া করে|প্লিজ|একটু|আরে|আচ্ছা|ওকে|hello|hi|hey|please|kindly|ok|okay)[,\\s:!।-]+", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s+(?:প্লিজ|তো|একটু|না|ভাই|প্লিস|please|kindly|now|pls|bhai)$", RegexOption.IGNORE_CASE), "")
             .trim()
+        // Collapse repeated consecutive leading words from STT stutters ("open open YouTube" -> "open YouTube")
+        norm = norm.replace(Regex("^(open|launch|start|run|kholo|খোলো|খুলো|ওপেন|চালু)(?:\\s+\\1)+\\s+", RegexOption.IGNORE_CASE), "$1 ")
         val lower = norm.lowercase()
 
+        val blockedAppTargets = setOf(
+            "ব্যা", "হোম", "পিছন", "wifi", "wi-fi", "ওয়াইফাই", "ওয়াইফাই", "bluetooth", "ব্লুটুথ",
+            "hotspot", "হটস্পট", "storage", "স্টোরেজ", "location", "লোকেশন", "gps", "airplane", "এয়ারপ্লেন",
+            "flashlight", "torch", "ফ্ল্যাশলাইট", "টর্চ", "বন্ধ", "ক্লোজ", "close", "bondho", "stop",
+            "skip song", "prev track", "sound barhao", "phone lock", "screen lock",
+            "ওকে", "ওক", "তাকে", "তাক", "উনাকে", "উনাক", "একে", "তাদের", "কাউকে", "একজনকে", "বন্ধু",
+            "ওই লোকটাকে", "ওই যে লোকটাকে", "এই লোকটাকে", "him", "her", "them", "someone", "anyone",
+            "that guy", "that person", "the person", "the app", "ওই অ্যাপ", "এই অ্যাপ",
+            "ওকেকে", "তাকেকে", "himকে", "herকে", "বাদ", "থাক", "ওটা", "এটা", "ওইটা", "এইটা", "it", "this", "that",
+        )
+        val ambiguousTargetPhrases = listOf(
+            "ওই লোক", "এই লোক", "ওই যে লোক", "লোকটা", "লোকটি", "ওই অ্যাপ", "এই অ্যাপ",
+            "the app", "that guy", "that person", "the person",
+        )
+        val ambiguousTargetTokens = setOf(
+            "তাকে", "ওকে", "উনাকে", "কাউকে", "কাউকেকে", "তাদের", "তাদেরকে", "একজনকে", "একজনকেকে",
+            "ওটা", "এটা", "ওইটা", "এইটা", "বন্ধু", "বন্ধুকে",
+            "তাকেকে", "ওকেকে", "উনাকেকে", "একেকে",
+        )
+        val ambiguousTargetWordsRegex = Regex("(?i)^(?:him|her|them|someone|anyone|it|this|that)(?:কে)?(?:\\s+খুল|\\s+খোল|\\s+open|\\s+কর|$)")
+        fun hasAmbiguousTargetWord(s: String): Boolean {
+            if (ambiguousTargetPhrases.any { it in s }) return true
+            val tokens = s.split(Regex("[\\s,।:!?-]+"))
+            return tokens.any { it in ambiguousTargetTokens }
+        }
+        fun isUnsafeAppTarget(raw: String, cleanedTarget: String): Boolean {
+            if (AppLauncherResolver.isGenericAppPlaceholder(cleanedTarget)) return false
+            val rl = raw.trim().lowercase()
+            val tl = cleanedTarget.trim().lowercase()
+            return rl.isBlank() || tl.isBlank() ||
+                rl in nonAppWords || tl in nonAppWords ||
+                rl in blockedAppTargets || tl in blockedAppTargets ||
+                rl in setOf("back", "home", "home jao", "go back", "go home") ||
+                tl in setOf("back", "home", "home jao", "go back", "go home", "back কর", "home কর") ||
+                tl.startsWith("back ") || tl.startsWith("home jao") ||
+                hasAmbiguousTargetWord(rl) || hasAmbiguousTargetWord(tl) ||
+                ambiguousTargetWordsRegex.containsMatchIn(rl) ||
+                ambiguousTargetWordsRegex.containsMatchIn(tl) ||
+                ContactResolver.isAmbiguousPronoun(rl) || ContactResolver.isAmbiguousPronoun(tl) ||
+                tl.contains("বন্ধ") || tl.contains("bondho") || tl.contains("delete") || tl.contains("ডিলিট") ||
+                tl.contains("ব্যাকে") || tl.contains("হোমে") || tl.contains("যাও") || tl.contains("বাদ") ||
+                tl.contains("go back") || tl.contains("go home") || tl.contains("হোম স্ক্রিন") || tl.contains("home screen") ||
+                tl.contains("skip song") || tl.contains("prev track") || tl.contains("sound barhao") ||
+                tl.contains("phone lock") || tl.contains("screen lock") ||
+                tl.length > 45
+        }
         for (verb in leadingLaunchVerbs) {
             if (lower.startsWith(verb)) {
-                val target = norm.drop(verb.length)
-                    .trim()
-                    .trimStart(',', ':', '-', '।')
-                    .let { cleanExtractedAppPhrase(it) }
-                if (target.isNotBlank() && target.lowercase() !in nonAppWords && target.length <= 45) {
+                val rawTarget = norm.drop(verb.length).trim().trimStart(',', ':', '-', '।')
+                val target = cleanExtractedAppPhrase(rawTarget)
+                if (!isUnsafeAppTarget(rawTarget, target)) {
                     return target
                 }
             }
@@ -1241,11 +1722,9 @@ object OfflineCommandParser {
 
         for (verb in trailingLaunchVerbs) {
             if (lower.endsWith(verb)) {
-                val target = norm.dropLast(verb.length)
-                    .trim()
-                    .trimEnd(',', ':', '-', '।')
-                    .let { cleanExtractedAppPhrase(it) }
-                if (target.isNotBlank() && target.lowercase() !in nonAppWords && target.length <= 45) {
+                val rawTarget = norm.dropLast(verb.length).trim().trimEnd(',', ':', '-', '।')
+                val target = cleanExtractedAppPhrase(rawTarget)
+                if (!isUnsafeAppTarget(rawTarget, target)) {
                     return target
                 }
             }
@@ -1307,9 +1786,7 @@ object OfflineCommandParser {
         val lower = normalizeBengaliDigits(cleaned).lowercase()
         val cancelWords = setOf("বাতিল", "বাদ দাও", "না", "থাক", "cancel", "stop", "forget it", "never mind")
         if (lower in cancelWords) return null
-        if (Regex("(?i)\\b(?:otp|pin|cvv|mpin|password)\\b").containsMatchIn(lower) ||
-            lower.contains("পিন") || lower.contains("ওটিপি") || lower.contains("পাসওয়ার্ড")
-        ) {
+        if (SecurityPolicy.hasSecretKeyword(cleaned, lower)) {
             return ParsedOfflineCommand(
                 actionType = "MONEY_TRANSFER",
                 normalizedIntent = "BLOCKED_SENSITIVE_SMS",

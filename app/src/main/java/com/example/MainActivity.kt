@@ -23,9 +23,11 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Icon
@@ -44,6 +46,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -72,6 +75,7 @@ import com.example.service.ShuvoHandsFreeWakeService
 import com.example.ui.AccessibilityGuideDialog
 import com.example.ui.AppTab
 import com.example.ui.DashboardScreen
+import com.example.ui.HistoryScreen
 import com.example.ui.MainViewModel
 import com.example.ui.PinVerifyDialog
 import com.example.ui.RiskConfirmationDialog
@@ -149,7 +153,10 @@ private fun ShuvoMainShell(
                 val app = checkNotNull(this[APPLICATION_KEY])
                 MainViewModel(
                     store = LocalShuvoStore(app),
-                    aiEngine = ShuvoAiEngine(),
+                    aiEngine = ShuvoAiEngine(
+                        isCloudConfigured = { com.example.core.FirebaseConfigStatus.isFirebaseConfigured(app) },
+                        isNetworkAvailable = { DeviceActionExecutor.isNetworkAvailable(app) },
+                    ),
                 )
             }
         },
@@ -174,9 +181,100 @@ private fun ShuvoMainShell(
     val accessibilityConnected by ShuvoAccessibilityService.isConnected.collectAsStateWithLifecycle()
     val lastScreenSummary by ShuvoAccessibilityService.lastScreenSummary.collectAsStateWithLifecycle()
     val wakeSnapshot by ShuvoHandsFreeWakeService.snapshot.collectAsStateWithLifecycle()
+    val wakeTelemetry by ShuvoHandsFreeWakeService.telemetry.collectAsStateWithLifecycle()
+    var diagRefreshNonce by remember { mutableIntStateOf(0) }
+    var lastCapturedRawSpeech by remember { mutableStateOf("") }
+    var lastTrailingAfterWake by remember { mutableStateOf("") }
+    var lastWakeCheckStatus by remember { mutableStateOf("UNMEASURED") }
 
     val recoveryStore = remember(context) { com.example.core.VoiceSessionRecoveryStore(context) }
     val voiceController = remember(context) { VoiceController(context) }
+    val recordDiagnosticEntry: (
+        rawSpeech: String,
+        trailingAfterWake: String,
+        wakeStatus: String,
+        micStatus: String,
+        sttStatus: String,
+        intent: String,
+        functionName: String,
+        target: String,
+        actionMethod: String,
+        securityStatus: String,
+        actionStatus: String,
+        resultStatus: String,
+        ttsStatus: String,
+        aiUsed: Boolean,
+        aiReason: String,
+        errorNote: String,
+    ) -> Unit = remember(context, voiceController, vm) {
+        { rawSpeech, trailingAfterWake, wakeStatus, micStatus, sttStatus, intent, functionName, target, actionMethod, securityStatus, actionStatus, resultStatus, ttsStatus, aiUsed, aiReason, errorNote ->
+            if (vm.diagnosticSession.isActive()) {
+                val liveProbe = com.example.core.DeviceLifecycleProbeSnapshot.capture(
+                    context = context,
+                    accessibilityConnected = ShuvoAccessibilityService.isConnected.value,
+                    speechRecognitionAvailable = voiceController.isSpeechRecognitionAvailable(),
+                    speechDialogAvailable = voiceController.canLaunchSpeechDialog(),
+                    firebaseConfigured = com.example.core.FirebaseConfigStatus.isFirebaseConfigured(context),
+                    networkAvailable = DeviceActionExecutor.isNetworkAvailable(context),
+                    bluetoothStatus = voiceController.getBluetoothAudioStatus(),
+                )
+                val liveWakeTel = ShuvoHandsFreeWakeService.telemetry.value
+                val sw = voiceController.getStopwatchSnapshot(
+                    commandLatency = vm.uiState.value.lastLatencySnapshot,
+                    aiModelUsed = vm.aiModelUsed(),
+                    aiDiagnostic = vm.aiDiagnosticCode(),
+                )
+                val c = sw.chainTiming
+                val timings = com.example.core.DiagnosticCommandTimings(
+                    wakeToMicMs = c.wakeToMicStartMs,
+                    micToFirstAudioMs = c.micStartToFirstAudioMs,
+                    micToSttReadyMs = c.micStartToSttReadyMs,
+                    sttReadyToFirstPartialMs = c.sttReadyToPartialMs,
+                    firstPartialToFinalMs = c.firstPartialToFinalMs,
+                    finalToIntentMs = c.finalToIntentMs,
+                    intentToActionMs = c.intentToActionStartMs,
+                    actionToResultMs = c.actionStartToDoneMs,
+                    resultToTtsMs = c.verifyToTtsStartMs,
+                    totalMs = c.totalEndToEndMs.takeIf { it >= 0L } ?: sw.totalCommandMs,
+                )
+                val oemReason = liveWakeTel.lastWakeDispatchReason.ifBlank {
+                    when {
+                        !liveProbe.isInteractive && liveProbe.isKeyguardLocked -> "screen_off_and_keyguard_locked"
+                        !liveProbe.isInteractive -> "screen_off_not_interactive"
+                        liveProbe.isKeyguardLocked -> "keyguard_locked"
+                        !liveProbe.hasMicPermission -> "mic_permission_missing"
+                        else -> ""
+                    }
+                }
+                vm.diagnosticSession.recordCommand(
+                    userSpeechRaw = rawSpeech,
+                    trailingCommandAfterWake = trailingAfterWake,
+                    wakeStatus = wakeStatus,
+                    micStatus = micStatus,
+                    sttStatus = sttStatus,
+                    intent = intent,
+                    functionName = functionName,
+                    target = target,
+                    actionMethod = actionMethod,
+                    securityStatus = securityStatus,
+                    actionStatus = actionStatus,
+                    resultStatus = resultStatus,
+                    ttsStatus = ttsStatus,
+                    aiUsed = aiUsed,
+                    aiReason = aiReason,
+                    screenInteractive = liveProbe.isInteractive,
+                    keyguardLocked = liveProbe.isKeyguardLocked,
+                    bluetoothRoute = liveProbe.bluetoothRouteMode.name,
+                    oemBlockReason = oemReason,
+                    timings = timings,
+                    traceEntries = voiceController.getTraceEntries(),
+                    errorNote = errorNote,
+                )
+                vm.notifyDiagnosticRecordChanged()
+                diagRefreshNonce++
+            }
+        }
+    }
     DisposableEffect(voiceController, vm) {
         voiceController.onPhaseChanged = { phase -> vm.setVoicePhase(phase) }
         voiceController.onSpeakingChanged = { speaking -> vm.setSpeaking(speaking) }
@@ -192,6 +290,50 @@ private fun ShuvoMainShell(
                 vm.updateTranscriptStatusHint(err)
             }
         }
+        voiceController.onDiagnosticChanged = { diag ->
+            vm.updateDiagnosticLine(diag)
+            diagRefreshNonce++
+        }
+        voiceController.onTtsStartLatencyMs = { _, _ ->
+            diagRefreshNonce++
+        }
+        voiceController.onColdStartSpeakStarted = {
+            ShuvoHandsFreeWakeService.sendControl(
+                context, ShuvoHandsFreeWakeService.ACTION_PAUSE_FOR_TTS
+            )
+        }
+        vm.onDiagnosticCommandFinished = { outcome ->
+            val sttLabel = if (outcome.fromVoice) {
+                voiceController.getLastSttError().takeIf { it.isNotBlank() && it != "NONE" }
+                    ?: voiceController.getStopwatchSnapshot().lastSttOutcome.ifBlank { "OK" }
+            } else {
+                "TEXT_INPUT"
+            }
+            val micLabel = if (outcome.fromVoice) {
+                voiceController.getMicOwnershipState().name
+            } else {
+                "TEXT_INPUT"
+            }
+            recordDiagnosticEntry(
+                if (outcome.fromVoice) lastCapturedRawSpeech.ifBlank { outcome.rawCommand } else outcome.rawCommand,
+                if (outcome.fromVoice) lastTrailingAfterWake else "",
+                if (outcome.fromVoice) lastWakeCheckStatus else "MANUAL_TEXT",
+                micLabel,
+                sttLabel,
+                outcome.intent,
+                outcome.functionName,
+                outcome.target,
+                outcome.actionMethod,
+                outcome.securityStatus,
+                outcome.actionStatus,
+                outcome.resultStatus,
+                voiceController.getLastTtsStatus(),
+                outcome.aiUsed,
+                outcome.aiReason,
+                outcome.errorNote,
+            )
+            lastTrailingAfterWake = ""
+        }
         voiceController.getActiveVoiceInfo()?.let { vm.setActiveVoiceInfo(it) }
         onDispose {
             voiceController.onPhaseChanged = null
@@ -200,6 +342,10 @@ private fun ShuvoMainShell(
             voiceController.onStatusHintChanged = null
             voiceController.onBluetoothRouteChanged = null
             voiceController.onTtsErrorChanged = null
+            voiceController.onDiagnosticChanged = null
+            voiceController.onTtsStartLatencyMs = null
+            voiceController.onColdStartSpeakStarted = null
+            vm.onDiagnosticCommandFinished = null
             voiceController.release()
         }
     }
@@ -212,6 +358,7 @@ private fun ShuvoMainShell(
     // Track foreground lifecycle & user-controlled continuous listening (never records in background)
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     var isAppForeground by remember { mutableStateOf(true) }
+    val latestWakeRunning by rememberUpdatedState(wakeSnapshot.running)
     val relistenHandler = remember { android.os.Handler(android.os.Looper.getMainLooper()) }
     var startVoiceCaptureRef by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -254,7 +401,7 @@ private fun ShuvoMainShell(
                     if (!dialogFallbackInFlight) {
                         voiceController.stopListening()
                         vm.setListening(false)
-                        if (wakeSnapshot.running && !voiceController.isSpeaking()) {
+                        if (latestWakeRunning && !voiceController.isSpeaking()) {
                             ShuvoHandsFreeWakeService.sendControl(
                                 context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
                             )
@@ -264,8 +411,22 @@ private fun ShuvoMainShell(
                 else -> Unit
             }
         }
+        val pkgReceiver = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: android.content.Context?, intent: Intent?) {
+                vm.invalidateInstalledAppsCache()
+                vm.refreshInstalledApps(context)
+            }
+        }
+        val pkgFilter = android.content.IntentFilter().apply {
+            addAction(Intent.ACTION_PACKAGE_ADDED)
+            addAction(Intent.ACTION_PACKAGE_REMOVED)
+            addAction(Intent.ACTION_PACKAGE_REPLACED)
+            addDataScheme("package")
+        }
+        ContextCompat.registerReceiver(context, pkgReceiver, pkgFilter, ContextCompat.RECEIVER_NOT_EXPORTED)
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            try { context.unregisterReceiver(pkgReceiver) } catch (_: Exception) {}
             relistenHandler.removeCallbacksAndMessages(null)
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
@@ -315,15 +476,14 @@ private fun ShuvoMainShell(
     }
 
     val speakIfEnabled: (String) -> Unit = { reply ->
+        val liveUiState = vm.uiState.value
         if (vm.profileSnapshot().voiceRepliesEnabled && reply.isNotBlank() && !voiceController.isListening()) {
             val queued = voiceController.speak(
                 text = reply,
+                actionTypeHint = liveUiState.lastSpokenActionType,
+                isErrorHint = liveUiState.lastSpokenIsError,
                 onDone = {
                     voiceController.markPipelineStage(VoicePipelineStage.TTS_COMPLETED)
-                    // Resume Hands-Free standby with centralized echo + decay guard (220ms + 300ms = 520ms)
-                    ShuvoHandsFreeWakeService.sendControl(
-                        context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_TTS
-                    )
                     val hasMic = ContextCompat.checkSelfPermission(
                         context, Manifest.permission.RECORD_AUDIO
                     ) == PackageManager.PERMISSION_GRANTED
@@ -339,32 +499,40 @@ private fun ShuvoMainShell(
                         lastActionType = liveUi.voiceContext.lastActionType,
                     )
                     if (shouldRelisten) {
+                        // Keep Hands-Free AudioRecord paused so SpeechRecognizer acquires the mic cleanly without collision!
                         relistenHandler.removeCallbacksAndMessages(null)
-                        // Calibrated acoustic decay guard so speaker tail never re-triggers STT
                         relistenHandler.postDelayed({
                             val latestUi = vm.uiState.value
-                            if (isAppForeground && !voiceController.isListening() && !voiceController.isSpeaking() &&
+                            if (isAppForeground && !dialogFallbackInFlight && !voiceController.isListening() && !voiceController.isSpeaking() &&
                                 latestUi.pendingAction == null && !latestUi.showPinDialog
                             ) {
                                 voiceController.markPipelineStage(VoicePipelineStage.LISTENING_RESUMED)
                                 startVoiceCaptureRef?.invoke()
+                            } else if (!voiceController.isListening() && !voiceController.isSpeaking() && !dialogFallbackInFlight) {
+                                ShuvoHandsFreeWakeService.sendControl(
+                                    context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_TTS
+                                )
                             }
                         }, VoiceTimingConfig.DEFAULT_RELISTEN_DECAY_GUARD_MS)
+                    } else {
+                        // Resume Hands-Free standby with centralized echo + decay guard (220ms + 300ms = 520ms)
+                        ShuvoHandsFreeWakeService.sendControl(
+                            context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_TTS
+                        )
                     }
                 },
             )
-            if (queued) {
-                // Pause AudioRecord VAD while Shuvo speaks so speaker output never self-wakes
+            if (queued || voiceController.hasPendingColdStartSpeak()) {
+                // Pause AudioRecord VAD while Shuvo speaks (or cold-start reply waits) so speaker output never self-wakes.
                 ShuvoHandsFreeWakeService.sendControl(
                     context, ShuvoHandsFreeWakeService.ACTION_PAUSE_FOR_TTS
                 )
-                voiceController.markPipelineStage(VoicePipelineStage.TTS_STARTED, "len=${reply.length}")
             } else {
                 ShuvoHandsFreeWakeService.sendControl(
                     context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
                 )
             }
-        } else if (!voiceController.isListening() && !voiceController.isSpeaking()) {
+        } else if (!voiceController.isListening() && !voiceController.isSpeaking() && !voiceController.hasPendingColdStartSpeak()) {
             ShuvoHandsFreeWakeService.sendControl(
                 context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
             )
@@ -386,7 +554,7 @@ private fun ShuvoMainShell(
                 ?.map { it.trim() }
                 ?.filter { it.isNotBlank() }
                 .orEmpty()
-            val installed = com.example.core.AppLauncherResolver.queryInstalledLaunchableApps(context)
+            val installed = vm.getCachedInstalledApps(context)
             val customAliases = vm.appAliases.value.associate { it.alias to it.targetPackage.ifBlank { it.targetLabel } }
             val spoken = com.example.core.AppLauncherResolver.selectBestCommandHypothesis(matches, installed, customAliases)
             val practiceTarget = pendingPracticePhrase
@@ -399,24 +567,63 @@ private fun ShuvoMainShell(
                         context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
                     )
                 } else {
+                    lastCapturedRawSpeech = spoken
                     val handoffToken = pendingWakeHandoffToken
                     if (handoffToken != null) {
                         onConsumeWakeHandoffToken()
                         val customWake = vm.profileSnapshot().wakeWord.ifBlank { ForegroundWakeWordPolicy.DEFAULT_WAKE_WORD }
                         when (val check = ShuvoHandsFreeWakeService.coordinator.verifyHandoffTranscript(handoffToken, spoken, customWake)) {
                             is WakePhraseCheckResult.Confirmed -> {
+                                lastWakeCheckStatus = "DETECTED"
+                                lastTrailingAfterWake = check.trailingCommand
                                 if (check.trailingCommand.isNotBlank()) {
-                                    vm.submitCommand(context, check.trailingCommand, fromVoice = true, onStageMarked = recordVoiceStage, onSpeak = speakIfEnabled)
+                                    vm.submitCommand(
+                                        context = context,
+                                        rawInput = check.trailingCommand,
+                                        fromVoice = true,
+                                        onStageMarked = recordVoiceStage,
+                                        activePackageOverride = ShuvoAccessibilityService.lastActivePackage.value,
+                                        onSpeak = speakIfEnabled,
+                                    )
                                     if (!vm.profileSnapshot().voiceRepliesEnabled) {
                                         ShuvoHandsFreeWakeService.sendControl(context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT)
                                     }
                                 } else {
                                     vm.updateTranscriptStatusHint("জি, শুনছি — আপনার কমান্ড বলুন।")
-                                    relistenHandler.postDelayed({ startVoiceCaptureRef?.invoke() }, VoiceTimingConfig.DEFAULT_RELISTEN_DECAY_GUARD_MS)
+                                    relistenHandler.removeCallbacksAndMessages(null)
+                                    relistenHandler.postDelayed({
+                                        if (isAppForeground && !dialogFallbackInFlight && !voiceController.isListening() && !voiceController.isSpeaking()) {
+                                            startVoiceCaptureRef?.invoke()
+                                        } else if (!voiceController.isListening() && !voiceController.isSpeaking() && !dialogFallbackInFlight) {
+                                            ShuvoHandsFreeWakeService.sendControl(
+                                                context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
+                                            )
+                                        }
+                                    }, VoiceTimingConfig.DEFAULT_RELISTEN_DECAY_GUARD_MS)
                                 }
                             }
                             is WakePhraseCheckResult.RejectedBackgroundNoise,
                             is WakePhraseCheckResult.IgnoredStaleToken -> {
+                                lastWakeCheckStatus = "NOT_DETECTED"
+                                lastTrailingAfterWake = ""
+                                recordDiagnosticEntry(
+                                    spoken,
+                                    "",
+                                    "NOT_DETECTED:${check.javaClass.simpleName}",
+                                    voiceController.getMicOwnershipState().name,
+                                    "DIALOG_OK",
+                                    "NONE",
+                                    "NONE",
+                                    "NONE",
+                                    "none",
+                                    "NOT_REACHED",
+                                    "SKIPPED",
+                                    "REJECTED_WAKE",
+                                    voiceController.getLastTtsStatus(),
+                                    false,
+                                    "wake_rejected",
+                                    check.javaClass.simpleName,
+                                )
                                 // Quietly return to standby without executing background chatter
                                 ShuvoHandsFreeWakeService.sendControl(
                                     context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
@@ -424,7 +631,16 @@ private fun ShuvoMainShell(
                             }
                         }
                     } else {
-                        vm.submitCommand(context, spoken, fromVoice = true, onStageMarked = recordVoiceStage, onSpeak = speakIfEnabled)
+                        lastWakeCheckStatus = "MANUAL_DIALOG"
+                        lastTrailingAfterWake = ""
+                        vm.submitCommand(
+                            context = context,
+                            rawInput = spoken,
+                            fromVoice = true,
+                            onStageMarked = recordVoiceStage,
+                            activePackageOverride = ShuvoAccessibilityService.lastActivePackage.value,
+                            onSpeak = speakIfEnabled,
+                        )
                         if (!vm.profileSnapshot().voiceRepliesEnabled) {
                             ShuvoHandsFreeWakeService.sendControl(context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT)
                         }
@@ -448,7 +664,7 @@ private fun ShuvoMainShell(
 
     val launchSystemVoiceDialog: () -> Unit = {
         // Collision guard: never keep TTS speaking while launching system voice capture
-        voiceController.stopSpeaking()
+        voiceController.stopSpeaking(reason = "dialog_handoff", invokeCompletionCallback = false)
         ShuvoHandsFreeWakeService.sendControl(
             context, ShuvoHandsFreeWakeService.ACTION_PAUSE_FOR_STT
         )
@@ -484,24 +700,63 @@ private fun ShuvoMainShell(
                 context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
             )
         } else {
+            lastCapturedRawSpeech = resolvedText
             val handoffToken = pendingWakeHandoffToken
             if (handoffToken != null) {
                 onConsumeWakeHandoffToken()
                 val customWake = vm.profileSnapshot().wakeWord.ifBlank { ForegroundWakeWordPolicy.DEFAULT_WAKE_WORD }
                 when (val check = ShuvoHandsFreeWakeService.coordinator.verifyHandoffTranscript(handoffToken, resolvedText, customWake)) {
                     is WakePhraseCheckResult.Confirmed -> {
+                        lastWakeCheckStatus = "DETECTED"
+                        lastTrailingAfterWake = check.trailingCommand
                         if (check.trailingCommand.isNotBlank()) {
-                            vm.submitCommand(context, check.trailingCommand, fromVoice = true, onStageMarked = recordVoiceStage, onSpeak = speakIfEnabled)
+                            vm.submitCommand(
+                                context = context,
+                                rawInput = check.trailingCommand,
+                                fromVoice = true,
+                                onStageMarked = recordVoiceStage,
+                                activePackageOverride = ShuvoAccessibilityService.lastActivePackage.value,
+                                onSpeak = speakIfEnabled,
+                            )
                             if (!vm.profileSnapshot().voiceRepliesEnabled) {
                                 ShuvoHandsFreeWakeService.sendControl(context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT)
                             }
                         } else {
                             vm.updateTranscriptStatusHint("জি, শুনছি — আপনার কমান্ড বলুন।")
-                            relistenHandler.postDelayed({ startVoiceCaptureRef?.invoke() }, VoiceTimingConfig.DEFAULT_RELISTEN_DECAY_GUARD_MS)
+                            relistenHandler.removeCallbacksAndMessages(null)
+                            relistenHandler.postDelayed({
+                                if (isAppForeground && !dialogFallbackInFlight && !voiceController.isListening() && !voiceController.isSpeaking()) {
+                                    startVoiceCaptureRef?.invoke()
+                                } else if (!voiceController.isListening() && !voiceController.isSpeaking() && !dialogFallbackInFlight) {
+                                    ShuvoHandsFreeWakeService.sendControl(
+                                        context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
+                                    )
+                                }
+                            }, VoiceTimingConfig.DEFAULT_RELISTEN_DECAY_GUARD_MS)
                         }
                     }
                     is WakePhraseCheckResult.RejectedBackgroundNoise,
                     is WakePhraseCheckResult.IgnoredStaleToken -> {
+                        lastWakeCheckStatus = "NOT_DETECTED"
+                        lastTrailingAfterWake = ""
+                        recordDiagnosticEntry(
+                            resolvedText,
+                            "",
+                            "NOT_DETECTED:${check.javaClass.simpleName}",
+                            voiceController.getMicOwnershipState().name,
+                            voiceController.getStopwatchSnapshot().lastSttOutcome.ifBlank { "OK" },
+                            "NONE",
+                            "NONE",
+                            "NONE",
+                            "none",
+                            "NOT_REACHED",
+                            "SKIPPED",
+                            "REJECTED_WAKE",
+                            voiceController.getLastTtsStatus(),
+                            false,
+                            "wake_rejected",
+                            check.javaClass.simpleName,
+                        )
                         // Silently resume standby without executing unrelated ambient speech
                         ShuvoHandsFreeWakeService.sendControl(
                             context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
@@ -509,7 +764,16 @@ private fun ShuvoMainShell(
                     }
                 }
             } else {
-                vm.submitCommand(context, resolvedText, fromVoice = true, onStageMarked = recordVoiceStage, onSpeak = speakIfEnabled)
+                lastWakeCheckStatus = "MANUAL_MODE"
+                lastTrailingAfterWake = ""
+                vm.submitCommand(
+                    context = context,
+                    rawInput = resolvedText,
+                    fromVoice = true,
+                    onStageMarked = recordVoiceStage,
+                    activePackageOverride = ShuvoAccessibilityService.lastActivePackage.value,
+                    onSpeak = speakIfEnabled,
+                )
                 if (!vm.profileSnapshot().voiceRepliesEnabled) {
                     ShuvoHandsFreeWakeService.sendControl(context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT)
                 }
@@ -518,12 +782,33 @@ private fun ShuvoMainShell(
     }
 
     val startVoiceCapture: () -> Unit = {
+        lastCapturedRawSpeech = ""
+        lastTrailingAfterWake = ""
         val practiceTarget = pendingPracticePhrase
         val langMode = if (practiceTarget != null) "EN" else (profile?.languageMode ?: "BN_EN")
-        // Pause standby AudioRecord so SpeechRecognizer holds exclusive microphone access
-        ShuvoHandsFreeWakeService.sendControl(
-            context, ShuvoHandsFreeWakeService.ACTION_PAUSE_FOR_STT
-        )
+        // Synchronously pause & release standby AudioRecord so SpeechRecognizer gets exclusive mic access
+        val wasHoldingMic = ShuvoHandsFreeWakeService.pauseImmediatelyForStt(context)
+        val handoffTok = pendingWakeHandoffToken
+        var wakeDetectedAtMs = -1L
+        var preRollMs = -1L
+        var preRollMode = com.example.core.PreRollDeliveryMode.NONE.code
+        if (handoffTok != null) {
+            val freshSnap = ShuvoHandsFreeWakeService.preRollHandoffStore.consumeIfFresh(
+                token = handoffTok,
+                nowElapsedMs = android.os.SystemClock.elapsedRealtime(),
+            )
+            if (freshSnap != null) {
+                wakeDetectedAtMs = freshSnap.capturedAtElapsedMs
+                preRollMs = freshSnap.durationMs
+                preRollMode = freshSnap.deliveryMode.code
+                // Strict privacy hygiene: wipe raw PCM bytes immediately in snapshot-only mode
+                freshSnap.wipe()
+            } else {
+                wakeDetectedAtMs = wakeTelemetry.lastWakeDetectedElapsedMs
+                preRollMs = wakeTelemetry.lastPreRollMs
+                preRollMode = wakeTelemetry.lastPreRollDeliveryMode
+            }
+        }
         voiceController.startListening(
             languageMode = langMode,
             onPartialResult = { vm.updateTranscript(it) },
@@ -535,7 +820,7 @@ private fun ShuvoMainShell(
                 if (target != null) {
                     handleFinalTranscript(alternatives.first())
                 } else {
-                    val installed = com.example.core.AppLauncherResolver.queryInstalledLaunchableApps(context)
+                    val installed = vm.getCachedInstalledApps(context)
                     val customAliases = vm.appAliases.value.associate { it.alias to it.targetPackage.ifBlank { it.targetLabel } }
                     val best = com.example.core.AppLauncherResolver.selectBestCommandHypothesis(alternatives, installed, customAliases)
                     handleFinalTranscript(best)
@@ -543,7 +828,30 @@ private fun ShuvoMainShell(
             },
             onError = { msg ->
                 pendingPracticePhrase = null
+                val hadWakeHandoff = pendingWakeHandoffToken != null
                 onConsumeWakeHandoffToken()
+                val sttErr = voiceController.getLastSttError().ifBlank { "ERROR_UNKNOWN" }
+                val isMicFail = msg.contains("মাইক্রোফোন", ignoreCase = true) ||
+                    msg.contains("permission", ignoreCase = true) ||
+                    msg.contains("mic", ignoreCase = true)
+                recordDiagnosticEntry(
+                    "",
+                    "",
+                    if (hadWakeHandoff) "HANDOFF_FAILED" else "MANUAL_MODE",
+                    if (isMicFail) "FAILED:$sttErr" else voiceController.getMicOwnershipState().name,
+                    "ERROR:$sttErr",
+                    "NONE",
+                    "NONE",
+                    "NONE",
+                    "none",
+                    "NOT_REACHED",
+                    "SKIPPED",
+                    "STT_OR_MIC_ERROR",
+                    voiceController.getLastTtsStatus(),
+                    false,
+                    "not_reached",
+                    msg.take(120),
+                )
                 ShuvoHandsFreeWakeService.sendControl(
                     context, ShuvoHandsFreeWakeService.ACTION_RESUME_AFTER_STT
                 )
@@ -554,6 +862,10 @@ private fun ShuvoMainShell(
             onFallbackToDialog = {
                 launchSystemVoiceDialog()
             },
+            micHandoffDelayMs = if (wasHoldingMic) 120L else 0L,
+            wakeDetectedAtMs = wakeDetectedAtMs,
+            preRollMs = preRollMs,
+            preRollDeliveryMode = preRollMode,
         )
     }
     LaunchedEffect(startVoiceCapture) {
@@ -625,7 +937,10 @@ private fun ShuvoMainShell(
 
     val onMicToggle: () -> Unit = {
         relistenHandler.removeCallbacksAndMessages(null)
-        if (uiState.isListening) {
+        if (vm.uiState.value.isProcessing) {
+            vm.cancelActiveProcessing()
+        }
+        if (voiceController.isListening() || vm.uiState.value.isListening) {
             voiceController.stopListening()
             vm.setListening(false)
             pendingPracticePhrase = null
@@ -635,7 +950,7 @@ private fun ShuvoMainShell(
             )
         } else {
             // Immediately stop any active TTS so user speech is never cut off or echoed
-            voiceController.stopSpeaking()
+            voiceController.stopSpeaking(reason = "mic_tap", invokeCompletionCallback = false)
             val granted = ContextCompat.checkSelfPermission(
                 context, Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
@@ -646,7 +961,7 @@ private fun ShuvoMainShell(
 
     val onPracticeWithVoice: (String) -> Unit = { phrase ->
         relistenHandler.removeCallbacksAndMessages(null)
-        voiceController.stopSpeaking()
+        voiceController.stopSpeaking(reason = "practice_voice", invokeCompletionCallback = false)
         if (uiState.isListening) {
             voiceController.stopListening()
             vm.setListening(false)
@@ -668,10 +983,11 @@ private fun ShuvoMainShell(
     }
 
     // Idea #1: Auto-trigger voice when launched from Home-Screen Widget or Quick Settings Tile
+    val latestOnMicToggle by rememberUpdatedState(onMicToggle)
     LaunchedEffect(voiceTriggerNonce) {
         if (voiceTriggerNonce > 0) {
             vm.selectTab(AppTab.HOME)
-            if (!uiState.isListening) onMicToggle()
+            if (!vm.uiState.value.isListening) latestOnMicToggle()
         }
     }
 
@@ -697,6 +1013,23 @@ private fun ShuvoMainShell(
             }.also { it.start() }
         } else null
         onDispose { detector?.stop() }
+    }
+
+    // Enforce zero state leak whenever mode transitions to MANUAL (from Widget, Settings, or Home)
+    val activeModeRaw = profile?.assistantMode
+    LaunchedEffect(activeModeRaw) {
+        if (activeModeRaw == AssistantMode.MANUAL.value) {
+            relistenHandler.removeCallbacksAndMessages(null)
+            pendingPracticePhrase = null
+            onConsumeWakeHandoffToken()
+            if (voiceController.isListening() || vm.uiState.value.isListening) {
+                voiceController.stopListening()
+                vm.setListening(false)
+            }
+            if (wakeSnapshot.running) {
+                ShuvoHandsFreeWakeService.stop(context)
+            }
+        }
     }
 
     BackHandler(enabled = uiState.activeTab != AppTab.HOME) {
@@ -772,8 +1105,13 @@ private fun ShuvoMainShell(
                             alerts = alerts,
                             shortcuts = shortcuts,
                             onModeChange = { newMode ->
-                                if (newMode == AssistantMode.MANUAL && wakeSnapshot.running) {
-                                    ShuvoHandsFreeWakeService.stop(context)
+                                if (newMode == AssistantMode.MANUAL) {
+                                    relistenHandler.removeCallbacksAndMessages(null)
+                                    voiceController.stopListening()
+                                    voiceController.stopSpeaking(reason = "manual_mode", invokeCompletionCallback = false)
+                                    if (wakeSnapshot.running) {
+                                        ShuvoHandsFreeWakeService.stop(context)
+                                    }
                                 }
                                 vm.setAssistantMode(newMode, context)
                             },
@@ -805,6 +1143,23 @@ private fun ShuvoMainShell(
                                 vm.addVoiceNote(draft.title, draft.bullets, draft.category)
                             },
                             onToggleHideVoiceUi = vm::setHideVoiceUi,
+                            onCancelProcessing = vm::cancelActiveProcessing,
+                            onOpenHistory = { folder -> vm.openHistoryFolder(folder) },
+                        )
+
+                        AppTab.HISTORY -> HistoryScreen(
+                            logs = logs,
+                            alerts = alerts,
+                            initialFolder = uiState.preferredHistoryFolder,
+                            onReplayCommand = { cmd ->
+                                vm.selectTab(AppTab.HOME)
+                                vm.submitCommand(context, cmd, speakIfEnabled)
+                            },
+                            onResolveAlert = vm::resolveAlert,
+                            onClearCommandHistory = vm::clearCommandHistoryOnly,
+                            onClearAlerts = vm::clearSecurityAlertsOnly,
+                            onDeleteCommandLog = { log -> vm.deleteCommandLog(log.id) },
+                            onDeleteAlert = { alert -> vm.deleteSecurityAlert(alert.id) },
                         )
 
                         AppTab.TOOLS -> ToolsStudioScreen(
@@ -862,8 +1217,13 @@ private fun ShuvoMainShell(
                             alerts = alerts,
                             hasPinConfigured = vm.hasPinConfigured(),
                             onModeChange = { newMode ->
-                                if (newMode == AssistantMode.MANUAL && wakeSnapshot.running) {
-                                    ShuvoHandsFreeWakeService.stop(context)
+                                if (newMode == AssistantMode.MANUAL) {
+                                    relistenHandler.removeCallbacksAndMessages(null)
+                                    voiceController.stopListening()
+                                    voiceController.stopSpeaking(reason = "manual_mode", invokeCompletionCallback = false)
+                                    if (wakeSnapshot.running) {
+                                        ShuvoHandsFreeWakeService.stop(context)
+                                    }
                                 }
                                 vm.setAssistantMode(newMode, context)
                             },
@@ -916,7 +1276,7 @@ private fun ShuvoMainShell(
                             onCancelVoiceSession = {
                                 relistenHandler.removeCallbacksAndMessages(null)
                                 voiceController.stopListening()
-                                voiceController.stopSpeaking()
+                                voiceController.stopSpeaking(reason = "user_cancel", invokeCompletionCallback = false)
                                 pendingPracticePhrase = null
                                 vm.cancelActiveVoiceOrPatience()
                             },
@@ -926,6 +1286,142 @@ private fun ShuvoMainShell(
                             handsFreeStandbyRunning = wakeSnapshot.running,
                             handsFreeStatusLabelBn = wakeSnapshot.state.labelBn,
                             onToggleHandsFreeStandby = onToggleHandsFreeStandby,
+                            diagnosticsCardContent = {
+                                val probeSnapshot = remember(
+                                    diagRefreshNonce,
+                                    accessibilityConnected,
+                                    wakeSnapshot.bluetoothRouteMode,
+                                    isAppForeground,
+                                ) {
+                                    com.example.core.DeviceLifecycleProbeSnapshot.capture(
+                                        context = context,
+                                        accessibilityConnected = accessibilityConnected,
+                                        speechRecognitionAvailable = voiceController.isSpeechRecognitionAvailable(),
+                                        speechDialogAvailable = voiceController.canLaunchSpeechDialog(),
+                                        firebaseConfigured = com.example.core.FirebaseConfigStatus.isFirebaseConfigured(context),
+                                        networkAvailable = DeviceActionExecutor.isNetworkAvailable(context),
+                                        bluetoothStatus = voiceController.getBluetoothAudioStatus(),
+                                    )
+                                }
+                                val stopwatchSnapshot = remember(
+                                    diagRefreshNonce,
+                                    uiState.lastLatencySnapshot,
+                                    uiState.lastDiagnosticLine,
+                                ) {
+                                    voiceController.getStopwatchSnapshot(
+                                        commandLatency = uiState.lastLatencySnapshot,
+                                        aiModelUsed = vm.aiModelUsed(),
+                                        aiDiagnostic = vm.aiDiagnosticCode(),
+                                    )
+                                }
+                                val ttsInventory = remember(diagRefreshNonce, uiState.activeVoiceInfo) {
+                                    voiceController.getTtsVoiceInventory()
+                                }
+                                val chain = stopwatchSnapshot.chainTiming
+                                val lastCommandDiagnostic = remember(
+                                    diagRefreshNonce,
+                                    uiState.lastLatencySnapshot,
+                                    uiState.lastDiagnosticLine,
+                                    uiState.lastCmdActionFn,
+                                    uiState.lastCmdActionMethod,
+                                    wakeTelemetry.lastPreRollMs,
+                                ) {
+                                    com.example.core.LastCommandDiagnosticRecord(
+                                        wakeDetectorType = wakeTelemetry.wakeDetectorType,
+                                        wakeDetectedAtMs = voiceController.getLastWakeDetectedElapsedMs(),
+                                        wakePreRollMs = voiceController.getLastPreRollCapturedMs().takeIf { it >= 0L } ?: wakeTelemetry.lastPreRollMs,
+                                        wakeHandoffMs = voiceController.getLastWakeToHandoffMs(),
+                                        preRollDeliveryMode = voiceController.getLastPreRollModeUsed(),
+                                        micState = voiceController.getMicOwnershipState().name,
+                                        micCurrentOwner = voiceController.getMicCurrentOwner(),
+                                        micPreviousOwner = voiceController.getMicPreviousOwner(),
+                                        micLastTransition = voiceController.getLastMicTransitionLine(),
+                                        sttLocale = voiceController.getLastSttLocale(),
+                                        sttReadyMs = chain.micStartToSttReadyMs,
+                                        sttFirstPartialMs = chain.sttReadyToPartialMs,
+                                        sttFinalMs = chain.sttReadyToFinalMs,
+                                        sttError = voiceController.getLastSttError(),
+                                        detectedIntent = uiState.lastCmdIntent.ifBlank { "UNMEASURED" },
+                                        resolvedTarget = uiState.lastCmdTarget.ifBlank { "UNMEASURED" },
+                                        actionFunction = uiState.lastCmdActionFn.ifBlank { "UNMEASURED" },
+                                        actionMethod = uiState.lastCmdActionMethod.ifBlank { "UNMEASURED" },
+                                        actionStartMs = chain.finalToActionStartMs,
+                                        actionDoneMs = chain.actionStartToDoneMs,
+                                        actionOk = uiState.lastCmdActionOk,
+                                        aiUsed = uiState.lastCmdAiUsed,
+                                        aiReason = uiState.lastCmdAiReason,
+                                        aiLatencyMs = uiState.lastCmdAiLatencyMs,
+                                        aiTraceSummary = vm.aiRequestTraceSummary(),
+                                        ttsStartMs = chain.verifyToTtsStartMs,
+                                        ttsDoneMs = chain.ttsStartToDoneMs,
+                                        ttsStatus = voiceController.getLastTtsStatus(),
+                                    )
+                                }
+                                val sessionRecords = remember(uiState.diagnosticSessionNonce) {
+                                    vm.diagnosticSession.recordsSnapshot()
+                                }
+                                val sessionReportText = remember(
+                                    uiState.diagnosticSessionNonce,
+                                    diagRefreshNonce,
+                                    ttsInventory,
+                                    wakeTelemetry,
+                                ) {
+                                    vm.diagnosticSession.buildSessionReport(
+                                        probe = probeSnapshot,
+                                        wakeTelemetry = wakeTelemetry,
+                                        ttsInventory = ttsInventory,
+                                    )
+                                }
+                                com.example.ui.VoiceDiagnosticsCard(
+                                    probe = probeSnapshot,
+                                    stopwatch = stopwatchSnapshot,
+                                    wakeSnapshot = wakeSnapshot,
+                                    wakeTelemetry = wakeTelemetry,
+                                    ttsInventory = ttsInventory,
+                                    lastDiagnosticLine = uiState.lastDiagnosticLine,
+                                    lastCommandDiagnostic = lastCommandDiagnostic,
+                                    sessionActive = uiState.diagnosticSessionActive,
+                                    selectedScenarioId = uiState.diagnosticScenarioId,
+                                    sessionRecords = sessionRecords,
+                                    sessionReportText = sessionReportText,
+                                    onToggleSession = {
+                                        if (uiState.diagnosticSessionActive) {
+                                            vm.stopDiagnosticSession()
+                                        } else {
+                                            vm.startDiagnosticSession()
+                                        }
+                                        diagRefreshNonce++
+                                    },
+                                    onClearSession = {
+                                        vm.clearDiagnosticSession()
+                                        diagRefreshNonce++
+                                    },
+                                    onSelectScenario = { id ->
+                                        vm.selectDiagnosticScenario(id)
+                                    },
+                                    onRunMicSttProbe = {
+                                        diagRefreshNonce++
+                                        onMicToggle()
+                                    },
+                                    onRunFemaleTtsProbe = {
+                                        val ok = voiceController.speak(
+                                            text = "হ্যালো! আমি শুভ এ আই। এখন আপনার ফোনের নারী ভয়েস ও ল্যাটেন্সি পরীক্ষা করা হচ্ছে।",
+                                            actionTypeHint = "INFO",
+                                        )
+                                        if (!ok) {
+                                            vm.updateDiagnosticLine("TTS: probe_failed")
+                                        }
+                                        diagRefreshNonce++
+                                    },
+                                    onRescanTtsVoices = {
+                                        voiceController.rescanOrReinitTts()
+                                        diagRefreshNonce++
+                                    },
+                                    onRefreshProbe = {
+                                        diagRefreshNonce++
+                                    },
+                                )
+                            },
                         )
                     }
                 }
@@ -971,6 +1467,7 @@ private fun ShuvoMainShell(
 
 private fun tabIcon(tab: AppTab, selected: Boolean) = when (tab) {
     AppTab.HOME -> if (selected) Icons.Rounded.Home else Icons.Outlined.Home
+    AppTab.HISTORY -> if (selected) Icons.Rounded.History else Icons.Outlined.History
     AppTab.TOOLS -> if (selected) Icons.Rounded.AutoAwesome else Icons.Outlined.AutoAwesome
     AppTab.SECURITY -> if (selected) Icons.Rounded.Shield else Icons.Outlined.Shield
 }

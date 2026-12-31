@@ -120,6 +120,7 @@ fun SecurityCenterScreen(
     handsFreeStandbyRunning: Boolean = false,
     handsFreeStatusLabelBn: String = "",
     onToggleHandsFreeStandby: (Boolean) -> Unit = {},
+    diagnosticsCardContent: (@Composable () -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -203,6 +204,48 @@ fun SecurityCenterScreen(
                             modifier = Modifier.testTag("continuous_listening_switch"),
                         )
                     }
+                }
+            }
+
+            // Live Auto Mode Readiness Checklist (one-time legitimate Android setup, zero bypass)
+            item {
+                val hasMicPerm = androidx.core.content.ContextCompat.checkSelfPermission(
+                    context, android.Manifest.permission.RECORD_AUDIO
+                ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val hasNotifPerm = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.TIRAMISU ||
+                    androidx.core.content.ContextCompat.checkSelfPermission(
+                        context, android.Manifest.permission.POST_NOTIFICATIONS
+                    ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+                val ignoringBattery = runCatching {
+                    val pm = context.getSystemService(android.os.PowerManager::class.java)
+                    pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+                }.getOrDefault(false)
+                val accessibilityOn = com.example.accessibility.ShuvoAccessibilityService.isConnected.value
+                val firebaseReady = com.example.core.FirebaseConfigStatus.isFirebaseConfigured(context)
+
+                SecuritySectionCard("অটো মোড রেডিনেস চেকলিস্ট", Icons.Rounded.CheckCircle) {
+                    ReadinessStatusRow("মাইক্রোফোন অনুমতি (RECORD_AUDIO)", hasMicPerm)
+                    ReadinessStatusRow("নোটিফিকেশন অনুমতি (Android 13+)", hasNotifPerm)
+                    ReadinessStatusRow("ব্যাটারি অপটিমাইজেশন মুক্ত", ignoringBattery)
+                    ReadinessStatusRow("Hands-Free Standby সার্ভিস", handsFreeStandbyRunning)
+                    ReadinessStatusRow("Accessibility সার্ভিস (অন্য অ্যাপ নিয়ন্ত্রণ)", accessibilityOn)
+                    ReadinessStatusRow("Firebase Cloud AI কনফিগারেশন", firebaseReady)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            onClick = { DeviceActionExecutor.openBatterySaverSettings(context) },
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Battery সেটিংস") }
+                        OutlinedButton(
+                            onClick = onOpenAccessibilityGuide,
+                            modifier = Modifier.weight(1f),
+                        ) { Text("Accessibility") }
+                    }
+                }
+            }
+
+            if (diagnosticsCardContent != null) {
+                item {
+                    diagnosticsCardContent()
                 }
             }
 
@@ -772,6 +815,37 @@ private fun SecuritySectionCard(
                 Text(title, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
             }
             content()
+        }
+    }
+}
+
+@Composable
+private fun ReadinessStatusRow(
+    label: String,
+    ready: Boolean,
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f),
+        )
+        Surface(
+            color = (if (ready) AutoEmerald else ManualAmber).copy(alpha = 0.16f),
+            shape = RoundedCornerShape(50),
+        ) {
+            Text(
+                text = if (ready) "প্রস্তুত" else "বাকি",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = if (ready) AutoEmerald else ManualAmber,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+            )
         }
     }
 }

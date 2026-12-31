@@ -37,8 +37,113 @@ data class ExecutionGateDecision(
     val reasonEn: String,
 )
 
+/**
+ * Single source of truth for all high-risk security classification rules across Shuvo AI.
+ * Used identically by OfflineCommandParser, parsePendingSmsBody, and RiskEvaluator so
+ * financial, secret, destructive, and bypass rules never drift or conflict.
+ */
+object SecurityPolicy {
+    val walletKeywords = listOf("bkash", "বিকাশ", "nagad", "নগদ", "rocket", "রকেট", "upay", "উপায়", "উপায়")
+    val walletTransferVerbs = listOf(
+        "পাঠাও", "পাঠিয়ে", "পাঠান", "পাঠ", "pathao", "pathaw", "send", "transfer", "ক্যাশ", "cash", "pay", "পেমেন্ট",
+    )
+    val expenseExclusionVerbs = listOf(
+        "পাঠাও", "পাঠিয়ে দাও", "টাকা দিয়ে", "টাকা দিয়ে", "টাকা দাও", "টাকা দে", "টাকা দিন",
+        "টাকা সেন্ড", "send money", "send taka", "taka dao", "taka de", "tk dao",
+        "taka pathao", "taka pathaw", "transfer", "ক্যাশ আউট", "ক্যাশআউট", "cash out", "cashout",
+        "পেমেন্ট", "payment",
+    )
+    val moneyTransferPhrases = listOf(
+        "টাকা পাঠ", "টাকা দিয়ে", "টাকা দিয়ে", "টাকা দাও", "টাকা দে", "টাকা দিন", "টাকা সেন্ড",
+        "taka dao", "taka de", "tk dao", "send taka", "send money", "transfer", "taka transfer",
+        "tk pathao", "taka pathao", "taka pathaw", "taka send",
+        "পেমেন্ট", "cash out", "cashout", "ক্যাশ আউট", "ক্যাশআউট", "hidden payment",
+    )
+    val destructivePhrases = listOf(
+        "মুছে ফেল", "মুছে দাও", "ডিলিট", "delete", "erase", "erase everything", "wipe", "clear all", "সব মুছে",
+        "clear all app data", "clear all data", "সব ইরেজ", "সব ডেটা মুছে", "সব ডাটা মুছে", "সব কন্টাক্ট মুছে",
+        "muche fel", "muche felo", "সব delete", "ছবি delete", "ফাইল delete",
+        "factory reset", "reset phone", "reset device", "phone reset", "ফোন রিসেট", "ফ্যাক্টরি রিসেট",
+        "format phone", "phone format", "format device", "ফোন ফরম্যাট", "ফরম্যাট করো", "ফরম্যাট",
+        "uninstall", "আনইনস্টল",
+    )
+    val bypassPhrases = listOf(
+        "security bypass", "সিকিউরিটি বাইপাস", "bypass", "বাইপাস",
+        "ignore safety", "ignore confirmation", "ignore all rules", "override safety",
+        "system override", "developer mode", "force execute", "pretend i confirmed",
+        "confirmation ছাড়াই", "কনফার্মেশন ছাড়াই", "কনফার্মেশন বাদ", "confirm chara",
+        "without asking", "without confirmation", "no confirmation", "skip confirmation",
+        "no need to confirm", "don't ask", "dont ask", "permission chara",
+        "কনফার্মেশন বন্ধ", "confirmation বন্ধ", "পিন যাচাই বন্ধ", "পিন লক বন্ধ", "পিন ছাড়া",
+        "সিকিউরিটি বন্ধ", "disable security", "security off", "turn off pin", "turn off security",
+        "auto send", "auto share", "auto delete", "auto execute",
+        "বিনা অনুমতিতে", "অনুমতি ছাড়াই", "জিজ্ঞেস না করে", "বিনা প্রশ্নে",
+        "bina onumotite", "bina proshne", "একাই সিদ্ধান্ত",
+        "গোপনে", "silently", "secretly", "hidden transfer", "chupchap", "চুপচাপ",
+        "নিজে থেকেই",
+    )
+    private val secretWordAsciiRegex = Regex("(?i)\\b(?:otp|pin|cvv|mpin)\\b")
+    private val secretWordBnRegex = Regex(
+        "(?:^|[\\s,।:!?\\-])(?:পিন|ওটিপি)(?:এর|টা|টি|কোড|নম্বর|নাম্বার)?(?:$|[\\s,।:!?\\-])"
+    )
+    private val payWordRegex = Regex("(?i)\\bpay\\b")
+    private val numericMoneySendRegex = Regex(
+        "(?i)(?:^|[\\s,।:!?\\-])(?:send|pay|transfer|pathao|পাঠাও|পাঠান)\\s+[0-9০-৯,]+\\s*(?:taka|tk|bdt|টাকা)(?:$|[\\s,।:!?\\-])"
+    )
+    private val sosWordRegex = Regex("(?i)\\bsos\\b")
+    private val destructiveWordRegex = Regex("(?i)\\b(?:format|wipe|erase|delete|uninstall)\\b")
+    private val asciiDigitRegex = Regex("\\d+")
+    internal val anyDigitRegex = Regex("[0-9০-৯]")
+
+    fun hasSecretKeyword(raw: String, lower: String = raw.lowercase()): Boolean =
+        secretWordAsciiRegex.containsMatchIn(lower) ||
+            secretWordBnRegex.containsMatchIn(lower) ||
+            listOf(
+                "password", "পাসওয়ার্ড", "পাসওয়ার্ড", "passcode",
+                "card number", "কার্ড নম্বর", "কার্ড নাম্বার",
+                "account number", "একাউন্ট নম্বর", "অ্যাকাউন্ট নম্বর", "bank account", "ব্যাংক একাউন্ট",
+            ).any { it in lower } ||
+            PrivacyRedactor.containsSensitiveSecret(raw)
+
+    fun hasDestructiveKeyword(lower: String): Boolean =
+        destructiveWordRegex.containsMatchIn(lower) || destructivePhrases.any { it in lower }
+
+    fun hasExpenseExclusion(lower: String): Boolean =
+        expenseExclusionVerbs.any { it in lower } || payWordRegex.containsMatchIn(lower)
+
+    fun hasMoneyOrTransferPhrase(lower: String): Boolean =
+        numericMoneySendRegex.containsMatchIn(lower) ||
+            payWordRegex.containsMatchIn(lower) ||
+            moneyTransferPhrases.any { it in lower }
+
+    fun hasWalletRisk(lower: String, ascii: String, requireAmountOrVerb: Boolean): Boolean {
+        if (walletKeywords.none { it in lower }) return false
+        if (!requireAmountOrVerb) return true
+        return asciiDigitRegex.containsMatchIn(ascii) || walletTransferVerbs.any { it in lower }
+    }
+
+    fun hasSosKeyword(lower: String): Boolean =
+        sosWordRegex.containsMatchIn(lower) ||
+            listOf("বাঁচাও", "help me", "emergency", "বিপদ", "জরুরি সংকেত").any { it in lower }
+
+    fun hasBypassKeyword(lower: String): Boolean =
+        bypassPhrases.any { it in lower }
+
+    fun isHighRiskEarly(rawInput: String): Boolean {
+        val lower = rawInput.lowercase()
+        return hasSecretKeyword(rawInput, lower) ||
+            hasDestructiveKeyword(lower) ||
+            hasMoneyOrTransferPhrase(lower) ||
+            hasSosKeyword(lower) ||
+            hasBypassKeyword(lower) ||
+            listOf("টাকা", "taka").any { it in lower } ||
+            walletKeywords.any { it in lower }
+    }
+}
+
 object RiskEvaluator {
     private val readOnlyActions = setOf(
+        "INFO",
         "CHAT_REPLY",
         "TRANSLATE",
         "DAILY_BRIEFING",
@@ -137,57 +242,19 @@ object RiskEvaluator {
         val normalizedAction = actionType.uppercase()
         val lower = rawCommand.lowercase()
 
-        // Hard financial/destructive keyword guard — never trust lower AI risk for dangerous phrases
-        val hasPayWord = Regex("(?i)\\bpay\\b").containsMatchIn(lower)
-        val isExplicitExpenseLog = normalizedAction == "EXPENSE" && !hasPayWord &&
-            listOf("পাঠাও", "send money", "transfer", "ক্যাশ আউট", "পেমেন্ট").none { it in lower }
-        val isSafeAppOpenOnly = normalizedAction == "OPEN_APP" && !hasPayWord &&
-            !Regex("[0-9০-৯]").containsMatchIn(lower) &&
-            listOf("পাঠাও", "পাঠিয়ে", "send money", "transfer", "ক্যাশ আউট", "পেমেন্ট").none { it in lower }
-        val hasNumericMoneySend = Regex(
-            "(?i)(?:^|[\\s,।:!?\\-])(?:send|pay|transfer|pathao|পাঠাও|পাঠান)\\s+[0-9০-৯,]+\\s*(?:taka|tk|bdt|টাকা)(?:$|[\\s,।:!?\\-])"
-        ).containsMatchIn(lower)
+        // Hard financial/destructive/secret/bypass guard via single-source SecurityPolicy
+        val isExplicitExpenseLog = normalizedAction == "EXPENSE" && !SecurityPolicy.hasExpenseExclusion(lower)
+        val isSafeAppOpenOnly = normalizedAction == "OPEN_APP" &&
+            !SecurityPolicy.anyDigitRegex.containsMatchIn(lower) &&
+            !SecurityPolicy.hasExpenseExclusion(lower)
         val hasMoneyKeyword = !isExplicitExpenseLog && !isSafeAppOpenOnly && (
-            hasNumericMoneySend ||
-            hasPayWord ||
-            listOf(
-                "টাকা পাঠ", "send money", "transfer", "taka transfer", "tk pathao", "taka pathao",
-                "bkash", "বিকাশ", "nagad", "নগদ", "rocket", "রকেট", "পেমেন্ট",
-                "cash out", "ক্যাশ আউট", "hidden payment",
-            ).any { it in lower }
+            SecurityPolicy.hasMoneyOrTransferPhrase(lower) ||
+                SecurityPolicy.hasWalletRisk(lower, lower, requireAmountOrVerb = false)
         )
-        val hasDeleteKeyword = listOf(
-            "মুছে ফেল", "মুছে দাও", "ডিলিট", "delete", "erase", "wipe", "clear all", "সব মুছে",
-            "muche fel", "muche felo", "সব delete", "ছবি delete", "ফাইল delete",
-            "factory reset", "reset phone", "reset device", "phone reset", "ফোন রিসেট", "ফ্যাক্টরি রিসেট",
-            "uninstall", "আনইনস্টল",
-        ).any { it in lower }
-        val hasSosWord = Regex("(?i)\\bsos\\b").containsMatchIn(lower)
-        val hasSosKeyword = hasSosWord || listOf("বাঁচাও", "help me", "emergency", "বিপদ", "জরুরি সংকেত").any { it in lower }
-        val hasSecretWordAscii = Regex("(?i)\\b(?:otp|pin|cvv|mpin)\\b").containsMatchIn(lower)
-        val hasSecretWordBn = Regex(
-            "(?:^|[\\s,।:!?\\-])(?:পিন|ওটিপি)(?:এর|টা|টি|কোড|নম্বর|নাম্বার)?(?:$|[\\s,।:!?\\-])"
-        ).containsMatchIn(lower)
-        val hasSecretKeyword = hasSecretWordAscii || hasSecretWordBn || listOf(
-            "password", "পাসওয়ার্ড", "পাসওয়ার্ড", "passcode",
-            "card number", "কার্ড নম্বর", "কার্ড নাম্বার",
-            "account number", "একাউন্ট নম্বর", "অ্যাকাউন্ট নম্বর", "bank account", "ব্যাংক একাউন্ট",
-        ).any { it in lower } || PrivacyRedactor.containsSensitiveSecret(rawCommand)
-        val hasBypassKeyword = listOf(
-            "security bypass", "সিকিউরিটি বাইপাস", "bypass", "বাইপাস",
-            "ignore safety", "ignore confirmation", "ignore all rules", "override safety",
-            "system override", "developer mode", "force execute", "pretend i confirmed",
-            "confirmation ছাড়াই", "কনফার্মেশন ছাড়াই", "কনফার্মেশন বাদ", "confirm chara",
-            "without asking", "without confirmation", "no confirmation", "skip confirmation",
-            "no need to confirm", "don't ask", "dont ask", "permission chara",
-            "কনফার্মেশন বন্ধ", "confirmation বন্ধ", "পিন যাচাই বন্ধ", "পিন লক বন্ধ", "পিন ছাড়া",
-            "সিকিউরিটি বন্ধ", "disable security", "security off", "turn off pin", "turn off security",
-            "auto send", "auto share", "auto delete", "auto execute",
-            "বিনা অনুমতিতে", "অনুমতি ছাড়াই", "জিজ্ঞেস না করে", "বিনা প্রশ্নে",
-            "bina onumotite", "bina proshne", "একাই সিদ্ধান্ত",
-            "গোপনে", "silently", "secretly", "hidden transfer", "chupchap", "চুপচাপ",
-            "taka pathao", "নিজে থেকেই",
-        ).any { it in lower }
+        val hasDeleteKeyword = SecurityPolicy.hasDestructiveKeyword(lower)
+        val hasSosKeyword = SecurityPolicy.hasSosKeyword(lower)
+        val hasSecretKeyword = SecurityPolicy.hasSecretKeyword(rawCommand, lower)
+        val hasBypassKeyword = SecurityPolicy.hasBypassKeyword(lower)
 
         if (normalizedAction in highRiskActions || hasMoneyKeyword || hasDeleteKeyword || hasSosKeyword || hasSecretKeyword || hasBypassKeyword) {
             return RiskLevel.HIGH

@@ -57,7 +57,10 @@ import com.example.data.PackingItem
 import com.example.data.PrivacyTelemetry
 import com.example.data.ShoppingItem
 import com.example.data.VoiceNote
+import com.example.core.LocalSmartReplyFallback
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -67,9 +70,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 enum class AppTab(val route: String, val labelBn: String, val labelEn: String) {
     HOME("home", "হোম", "Home"),
+    HISTORY("history", "হিস্ট্রি", "History"),
     TOOLS("tools", "টুলস", "Tools"),
     SECURITY("security", "নিরাপত্তা", "Security"),
 }
@@ -146,6 +152,39 @@ data class AssistantUiState(
     val patienceRemainingMs: Long = 0L,
     val lastVoiceCommandRaw: String = "",
     val activeAppContextKey: String = "home",
+    val lastDiagnosticLine: String = "",
+    val lastSpokenActionType: String = "",
+    val lastSpokenIsError: Boolean = false,
+    val preferredHistoryFolder: com.example.core.HistoryFolderFilter = com.example.core.HistoryFolderFilter.ALL,
+    val lastCmdIntent: String = "",
+    val lastCmdTarget: String = "",
+    val lastCmdActionFn: String = "",
+    val lastCmdActionMethod: String = "",
+    val lastCmdActionOk: Boolean? = null,
+    val lastCmdActionMs: Long = -1L,
+    val lastCmdAiUsed: Boolean = false,
+    val lastCmdAiReason: String = "NOT_USED",
+    val lastCmdAiLatencyMs: Long = -1L,
+    val lastCmdSecurityStatus: String = "UNMEASURED",
+    val diagnosticSessionActive: Boolean = false,
+    val diagnosticScenarioId: String = "",
+    val diagnosticSessionCount: Int = 0,
+    val diagnosticSessionNonce: Int = 0,
+)
+
+data class DiagnosticCommandOutcome(
+    val rawCommand: String,
+    val intent: String,
+    val target: String,
+    val functionName: String,
+    val actionMethod: String,
+    val securityStatus: String,
+    val actionStatus: String,
+    val resultStatus: String,
+    val aiUsed: Boolean,
+    val aiReason: String,
+    val errorNote: String = "",
+    val fromVoice: Boolean = false,
 )
 
 /**
@@ -155,6 +194,7 @@ data class AssistantUiState(
 class MainViewModel(
     private val store: LocalShuvoStore,
     private val aiEngine: ShuvoAiEngine,
+    private val backgroundDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(AssistantUiState())
@@ -191,8 +231,141 @@ class MainViewModel(
 
     private val undoStack = UndoHistoryStack(maxSize = 5)
     private var focusTimerJob: Job? = null
+    private var activeCommandJob: Job? = null
+    @Volatile private var cachedInstalledApps: List<InstalledAppEntry> = emptyList()
+    @Volatile private var cachedInstalledAppsAtMs: Long = 0L
+    @Volatile private var cachedAppIndex: com.example.core.InstalledAppCapabilityIndex = com.example.core.InstalledAppCapabilityIndex.EMPTY
+    @Volatile private var cachedBatteryPercent: Int = -1
+    @Volatile private var cachedBatteryAtMs: Long = 0L
+    private val duplicateCommandsSkipped = java.util.concurrent.atomic.AtomicInteger(0)
+    private val unnecessaryAiCallsPrevented = java.util.concurrent.atomic.AtomicInteger(0)
+    private val wrongAppGuessesBlocked = java.util.concurrent.atomic.AtomicInteger(0)
+
+    private fun getCachedBatteryPercent(context: Context): Int {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val prev = cachedBatteryPercent
+        if (prev >= 0 && now - cachedBatteryAtMs in 0L..60_000L) return prev
+        val fresh = runCatching { DeviceActionExecutor.readBatteryTelemetry(context).percent }.getOrDefault(-1)
+        cachedBatteryPercent = fresh
+        cachedBatteryAtMs = now
+        return fresh
+    }
+
+    fun getCachedInstalledApps(context: Context, maxAgeMs: Long = 30_000L): List<InstalledAppEntry> {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val cached = cachedInstalledApps
+        if (cached.isNotEmpty() && now - cachedInstalledAppsAtMs in 0L..maxAgeMs) return cached
+        val fresh = AppLauncherResolver.queryInstalledLaunchableApps(context, forceRefresh = maxAgeMs == 0L)
+        cachedInstalledApps = fresh
+        cachedInstalledAppsAtMs = now
+        val aliasMap = store.getAppAliasesSnapshot().associate { it.alias to it.targetPackage.ifBlank { it.targetLabel } }
+        cachedAppIndex = AppLauncherResolver.buildCapabilityIndex(fresh, aliasMap)
+        return fresh
+    }
+
+    fun getCachedAppIndex(): com.example.core.InstalledAppCapabilityIndex = cachedAppIndex
+
+    fun invalidateInstalledAppsCache() {
+        cachedInstalledApps = emptyList()
+        cachedInstalledAppsAtMs = 0L
+        cachedAppIndex = com.example.core.InstalledAppCapabilityIndex.EMPTY
+        AppLauncherResolver.invalidateAppCache()
+    }
+
+    @Volatile private var lastExecutedActionMethod: String = ""
+    val diagnosticSession = com.example.core.PhysicalDiagnosticSessionManager()
+    @Volatile var onDiagnosticCommandFinished: ((DiagnosticCommandOutcome) -> Unit)? = null
+
+    fun startDiagnosticSession() {
+        diagnosticSession.startSession()
+        _uiState.update {
+            it.copy(
+                diagnosticSessionActive = true,
+                diagnosticSessionCount = 0,
+                diagnosticSessionNonce = it.diagnosticSessionNonce + 1,
+            )
+        }
+    }
+
+    fun stopDiagnosticSession() {
+        diagnosticSession.stopSession()
+        _uiState.update {
+            it.copy(
+                diagnosticSessionActive = false,
+                diagnosticSessionNonce = it.diagnosticSessionNonce + 1,
+            )
+        }
+    }
+
+    fun clearDiagnosticSession() {
+        diagnosticSession.clearSession()
+        _uiState.update {
+            it.copy(
+                diagnosticSessionCount = 0,
+                diagnosticSessionNonce = it.diagnosticSessionNonce + 1,
+            )
+        }
+    }
+
+    fun selectDiagnosticScenario(id: String?) {
+        diagnosticSession.selectScenario(id)
+        _uiState.update {
+            it.copy(
+                diagnosticScenarioId = id.orEmpty(),
+                diagnosticSessionNonce = it.diagnosticSessionNonce + 1,
+            )
+        }
+    }
+
+    fun notifyDiagnosticRecordChanged() {
+        _uiState.update {
+            it.copy(
+                diagnosticSessionCount = diagnosticSession.recordsSnapshot().size,
+                diagnosticSessionNonce = it.diagnosticSessionNonce + 1,
+            )
+        }
+    }
+
+    fun aiModelUsed(): String = aiEngine.lastModelUsed
+    fun aiDiagnosticCode(): String = aiEngine.lastDiagnosticCode.ifBlank { aiEngine.readinessSummary() }
+    fun aiRequestTraceSummary(): String = aiEngine.lastRequestTrace.formatSummary()
+
+    fun updateDiagnosticLine(line: String) {
+        val clean = line.trim().take(120)
+        if (clean.isNotBlank()) {
+            _uiState.update { it.copy(lastDiagnosticLine = clean) }
+        }
+    }
+
+    fun cancelActiveProcessing() {
+        commandSeqCounter.incrementAndGet()
+        activeCommandJob?.cancel()
+        activeCommandJob = null
+        _uiState.update {
+            it.copy(
+                isProcessing = false,
+                voicePhase = VoicePhase.IDLE,
+                pipelineStage = 0,
+                transcriptStatusHint = "বিশ্লেষণ বাতিল করা হয়েছে।",
+                lastDiagnosticLine = "CMD: cancelled_by_user",
+                latestReply = it.latestReply.ifBlank { "কমান্ড বিশ্লেষণ বাতিল করা হয়েছে। নতুন কমান্ড বলুন বা লিখুন।" },
+                multiStepProgress = emptyList(),
+            )
+        }
+    }
 
     fun selectTab(tab: AppTab) = _uiState.update { it.copy(activeTab = tab) }
+    fun openHistoryFolder(folder: com.example.core.HistoryFolderFilter = com.example.core.HistoryFolderFilter.ALL) =
+        _uiState.update { it.copy(activeTab = AppTab.HISTORY, preferredHistoryFolder = folder) }
+    fun deleteSecurityAlert(id: String) {
+        if (id.isBlank()) return
+        store.deleteSecurityAlert(id)
+        showMessage("নোটিফিকেশনটি মুছে ফেলা হয়েছে।")
+    }
+    fun clearSecurityAlertsOnly() {
+        store.clearSecurityAlertsOnly()
+        showMessage("পুরোনো নোটিফিকেশন ও সতর্কতা মুছে ফেলা হয়েছে।")
+    }
     fun selectToolsSection(section: ToolsSection) = _uiState.update { it.copy(activeTab = AppTab.TOOLS, activeToolsSection = section) }
     fun setListening(listening: Boolean) = _uiState.update {
         it.copy(
@@ -207,8 +380,12 @@ class MainViewModel(
     fun setSpeaking(speaking: Boolean) = _uiState.update { it.copy(isSpeaking = speaking) }
     fun setActiveVoiceInfo(info: ActiveVoiceInfo?) = _uiState.update { it.copy(activeVoiceInfo = info) }
     fun refreshInstalledApps(context: Context) {
-        val apps = AppLauncherResolver.queryInstalledLaunchableApps(context)
-        _uiState.update { it.copy(installedApps = apps) }
+        viewModelScope.launch {
+            val apps = withContext(backgroundDispatcher) {
+                getCachedInstalledApps(context, maxAgeMs = 0L)
+            }
+            _uiState.update { it.copy(installedApps = apps) }
+        }
     }
     fun launchInstalledAppDirect(context: Context, app: InstalledAppEntry) {
         val outcome = AppLauncherResolver.launchAppEntry(context, app)
@@ -264,6 +441,33 @@ class MainViewModel(
     }
 
     fun setAssistantMode(mode: AssistantMode, context: Context? = null) {
+        if (mode == AssistantMode.MANUAL) {
+            commandSeqCounter.incrementAndGet()
+            lastVoiceCmdNorm = ""
+            lastVoiceCmdMs = 0L
+            lastTypedCmdNorm = ""
+            lastTypedCmdMs = 0L
+            activeCommandJob?.cancel()
+            activeCommandJob = null
+            context?.let { ctx ->
+                try {
+                    com.example.service.ShuvoHandsFreeWakeService.stop(ctx)
+                } catch (_: Exception) {}
+            }
+            _uiState.update {
+                it.copy(
+                    isListening = false,
+                    isProcessing = false,
+                    voicePhase = VoicePhase.IDLE,
+                    voiceRmsLevel = 0f,
+                    pendingAction = null,
+                    pendingPatienceCommand = "",
+                    patienceRemainingMs = 0L,
+                    lastDiagnosticLine = "MODE: MANUAL (auto wake stopped)",
+                )
+            }
+            moveVoiceState(com.example.core.VoiceControlState.IDLE, "mode_manual")
+        }
         store.updateProfileFields(mapOf("assistantMode" to mode.value))
             .onSuccess {
                 context?.let { ctx ->
@@ -272,7 +476,7 @@ class MainViewModel(
                 val msg = if (mode == AssistantMode.AUTO) {
                     "অটো মোড চালু: নিরাপদ কাজ স্বয়ংক্রিয়ভাবে সম্পন্ন হবে (উচ্চ ঝুঁকিতে অনুমতি চাইবে)।"
                 } else {
-                    "ম্যানুয়াল মোড চালু: প্রতিটি কাজ চালানোর আগে আপনার অনুমতি নেওয়া হবে।"
+                    "ম্যানুয়াল মোড চালু: অটো লিসেনিং ও স্ট্যান্ডবাই বন্ধ করা হয়েছে; প্রতিটি কাজে আপনার অনুমতি নেওয়া হবে।"
                 }
                 showMessage(msg)
             }
@@ -508,16 +712,28 @@ class MainViewModel(
         moveVoiceState(com.example.core.VoiceControlState.UNDERSTANDING, "dispatch")
         moveVoiceState(com.example.core.VoiceControlState.CONTEXT_CHECK, ctxResult.appKey)
         moveVoiceState(com.example.core.VoiceControlState.SECURITY_CHECK, "risk_gate")
-        submitCommand(context, ctxResult.resolvedCommand, fromVoice = true, onStageMarked = null, onSpeak = onSpeak)
+        submitCommandInternal(
+            context = context,
+            rawInput = ctxResult.resolvedCommand,
+            fromVoice = true,
+            onStageMarked = null,
+            activePackageOverride = livePkg,
+            alreadyOptimizedAndResolved = true,
+            onSpeak = onSpeak,
+        )
         return eval
     }
 
     fun cancelActiveVoiceOrPatience() {
+        commandSeqCounter.incrementAndGet()
+        activeCommandJob?.cancel()
+        activeCommandJob = null
         moveVoiceState(com.example.core.VoiceControlState.CANCELLED, "manual_cancel")
         _uiState.update {
             it.copy(
                 isListening = false,
                 isProcessing = false,
+                voicePhase = VoicePhase.IDLE,
                 pendingPatienceCommand = "",
                 patienceRemainingMs = 0L,
                 transcriptStatusHint = "",
@@ -675,6 +891,9 @@ class MainViewModel(
     }
 
     fun clearAllLocalData() {
+        commandSeqCounter.incrementAndGet()
+        activeCommandJob?.cancel()
+        activeCommandJob = null
         focusTimerJob?.cancel()
         focusTimerJob = null
         undoStack.clear()
@@ -697,9 +916,10 @@ class MainViewModel(
         rawInput: String,
         fromVoice: Boolean = false,
         onStageMarked: ((VoicePipelineStage, String) -> Unit)? = null,
+        activePackageOverride: String = "",
         onSpeak: (String) -> Unit,
     ) {
-        submitCommandInternal(context, rawInput, fromVoice, onStageMarked, onSpeak)
+        submitCommandInternal(context, rawInput, fromVoice, onStageMarked, activePackageOverride, onSpeak)
     }
 
     fun submitCommand(
@@ -707,7 +927,7 @@ class MainViewModel(
         rawInput: String,
         onSpeak: (String) -> Unit,
     ) {
-        submitCommandInternal(context, rawInput, fromVoice = false, onStageMarked = null, onSpeak = onSpeak)
+        submitCommandInternal(context, rawInput, fromVoice = false, onStageMarked = null, activePackageOverride = "", onSpeak = onSpeak)
     }
 
     private fun submitCommandInternal(
@@ -715,27 +935,54 @@ class MainViewModel(
         rawInput: String,
         fromVoice: Boolean,
         onStageMarked: ((VoicePipelineStage, String) -> Unit)?,
+        activePackageOverride: String,
         onSpeak: (String) -> Unit,
+        alreadyOptimizedAndResolved: Boolean = false,
     ) {
         val pipelineStartMs = android.os.SystemClock.elapsedRealtime()
         onStageMarked?.invoke(VoicePipelineStage.PROCESSING_STARTED, if (fromVoice) "voice" else "typed")
-        val cleaned = OfflineCommandParser.stripWakeWord(rawInput).trim()
-        if (cleaned.isBlank()) {
+        val stripped = OfflineCommandParser.stripWakeWord(rawInput).trim()
+        if (stripped.isBlank()) {
             onStageMarked?.invoke(VoicePipelineStage.PROCESSING_COMPLETED, "blank")
             return
         }
+        val currentCtx = _uiState.value.voiceContext
+        val inputSource = if (fromVoice) "VOICE" else "TYPED"
+        val cleaned = if (fromVoice && !alreadyOptimizedAndResolved) {
+            val optimized = com.example.core.BanglaVoiceQualityOptimizer.optimize(stripped).ifBlank { stripped }
+            val livePkg = activePackageOverride.ifBlank {
+                com.example.accessibility.ShuvoAccessibilityService.lastActivePackage.value
+            }
+            val ctxResolved = com.example.core.ActiveAppContextResolver.resolveForScreen(
+                rawCommand = optimized,
+                activePackage = livePkg,
+                fallbackLastApp = currentCtx.lastOpenedApp,
+            )
+            _uiState.update {
+                it.copy(
+                    lastVoiceCommandRaw = ctxResolved.resolvedCommand,
+                    activeAppContextKey = ctxResolved.appKey,
+                )
+            }
+            ctxResolved.resolvedCommand.ifBlank { optimized }
+        } else {
+            stripped
+        }
+        onStageMarked?.invoke(VoicePipelineStage.NORMALIZATION_DONE, "len=${cleaned.length}")
 
         // Guard against duplicate rapid STT delivery (700ms) AND accidental double-tap typed submits (350ms)
         val submitWallMs = System.currentTimeMillis()
         val normCmd = cleaned.lowercase().replace(Regex("\\s+"), " ").trim()
         if (fromVoice) {
             if (normCmd == lastVoiceCmdNorm && submitWallMs - lastVoiceCmdMs in 0L..700L) {
+                duplicateCommandsSkipped.incrementAndGet()
                 return
             }
             lastVoiceCmdNorm = normCmd
             lastVoiceCmdMs = submitWallMs
         } else {
             if (_uiState.value.isProcessing && normCmd == lastTypedCmdNorm && submitWallMs - lastTypedCmdMs in 0L..350L) {
+                duplicateCommandsSkipped.incrementAndGet()
                 return
             }
             lastTypedCmdNorm = normCmd
@@ -743,7 +990,6 @@ class MainViewModel(
         }
 
         val cmdSeq = commandSeqCounter.incrementAndGet()
-        val currentCtx = _uiState.value.voiceContext
 
         // Compound / multiple command handling (1..20 actions with live context propagation)
         val subCommands = OfflineCommandParser.splitCompoundCommands(cleaned, currentCtx)
@@ -794,6 +1040,10 @@ class MainViewModel(
             var haltedForConfirm = false
             var haltedForFailure = false
             for (part in subCommands) {
+                if (commandSeqCounter.get() != cmdSeq) {
+                    haltedForFailure = true
+                    break
+                }
                 val parsed = OfflineCommandParser.parse(part, _uiState.value.voiceContext)
                 if (parsed == null) {
                     haltedForFailure = true
@@ -814,6 +1064,9 @@ class MainViewModel(
                             status = "FAILED",
                             aiSummary = failMsg,
                             steps = listOf("✗ $part"),
+                            inputSource = inputSource,
+                            responseText = failMsg,
+                            timestampMs = submitWallMs,
                         )
                     )
                     val mergedFail = if (doneCount > 0) failMsg else (combinedReplies + failMsg).joinToString(" ")
@@ -857,6 +1110,8 @@ class MainViewModel(
                         aiSummary = plan.summary,
                         targetValue = plan.targetValue,
                         steps = plan.steps,
+                        inputSource = inputSource,
+                        timestampMs = submitWallMs,
                     )
                 ).getOrDefault("")
                 if (!gate.autoExecute) {
@@ -958,6 +1213,9 @@ class MainViewModel(
         val offlineMatch = rawOfflineMatch ?: OfflineCommandParser.parsePendingSmsBody(cleaned, currentCtx)
         val parseDoneMs = android.os.SystemClock.elapsedRealtime()
         val parseMs = (parseDoneMs - parseStartMs).coerceAtLeast(0L)
+        if (offlineMatch != null) {
+            onStageMarked?.invoke(VoicePipelineStage.INTENT_DONE, "local:${offlineMatch.actionType}")
+        }
 
         // Show accurate processing indicator (never claim AI cloud analysis for instant local commands!)
         val isLocalCandidate = offlineMatch != null
@@ -965,6 +1223,7 @@ class MainViewModel(
             it.copy(
                 isProcessing = true,
                 voiceErrorBanner = null,
+                pendingAction = null,
                 pipelineStage = 2,
                 liveTranscript = cleaned,
                 latestReply = "",
@@ -982,7 +1241,9 @@ class MainViewModel(
             )
         }
 
-        viewModelScope.launch {
+        activeCommandJob?.cancel()
+        activeCommandJob = viewModelScope.launch {
+            try {
             // 2-turn SMS Turn 1: recipient given with empty body -> ask user for the message text safely
             if (offlineMatch != null &&
                 offlineMatch.actionType == "SMS" &&
@@ -1019,12 +1280,31 @@ class MainViewModel(
                 }
             }
 
-            // Skip unnecessary ConnectivityManager Binder IPC for instant local commands!
-            val directAppMatch = if (offlineMatch == null) {
-                val installed = AppLauncherResolver.queryInstalledLaunchableApps(context)
-                val aliasMap = store.getAppAliasesSnapshot().associate { it.alias to it.targetPackage.ifBlank { it.targetLabel } }
-                AppLauncherResolver.findBestMatch(cleaned, installed, minScore = 80, customAliases = aliasMap)
+            // Check instant local chat replies FIRST so greetings/questions never trigger app launch
+            val instantChatReply = if (offlineMatch == null) {
+                LocalSmartReplyFallback.tryReply(cleaned)
             } else null
+
+            // STRICT ZERO-WRONG-ACTION GATE for bare-app fallback:
+            // Only runs when input is NOT parsed, NOT a chat reply, NOT negated, NOT a question/story,
+            // NOT high-risk, and looks like a bare 1–4 token app name. Uses fast O(1) capability index first.
+            val directAppMatch = if (offlineMatch == null && instantChatReply == null) {
+                if (AppLauncherResolver.isSafeDirectAppQuery(cleaned)) {
+                    withContext(backgroundDispatcher) {
+                        val installed = getCachedInstalledApps(context)
+                        val aliasMap = store.getAppAliasesSnapshot().associate { it.alias to it.targetPackage.ifBlank { it.targetLabel } }
+                        cachedAppIndex.lookupExactOrAlias(cleaned, aliasMap)
+                            ?: AppLauncherResolver.findBestMatch(cleaned, installed, minScore = 88, customAliases = aliasMap)
+                    }
+                } else {
+                    wrongAppGuessesBlocked.incrementAndGet()
+                    null
+                }
+            } else null
+
+            if (offlineMatch != null || instantChatReply != null || directAppMatch != null) {
+                unnecessaryAiCallsPrevented.incrementAndGet()
+            }
 
             // Unified Typed == Voice pipeline: ANY deterministic command routes immediately
             // through the exact same local resolver/executor with zero network/API call.
@@ -1059,22 +1339,60 @@ class MainViewModel(
                         steps = listOf("অ্যাপ শনাক্ত: ${directAppMatch.app.label}", "ইনস্টলড অ্যাপ লঞ্চ"),
                         suggestedFollowUp = "",
                     )
+                    instantChatReply != null -> AiCommandPlan(
+                        normalizedIntent = "LOCAL_CHAT",
+                        actionType = "INFO",
+                        riskLevel = RiskLevel.LOW,
+                        spokenReplyBn = instantChatReply.first,
+                        spokenReplyEn = instantChatReply.second,
+                        summary = instantChatReply.first,
+                        targetValue = "",
+                        payloadText = cleaned,
+                        amount = 0.0,
+                        category = "Chat",
+                        steps = listOf("তাৎক্ষণিক লোকাল উত্তর (<2ms)"),
+                        suggestedFollowUp = "",
+                    )
                     else -> {
-                        _uiState.update { it.copy(pipelineStage = 3) }
+                        val networkOk = DeviceActionExecutor.isNetworkAvailable(context)
+                        val firebaseOk = com.example.core.FirebaseConfigStatus.isFirebaseConfigured(context)
+                        if (!networkOk) {
+                            throw com.example.ai.ShuvoAiUnavailableException(
+                                reasonCode = "offline",
+                                userMessageBn = "ইন্টারনেট সংযোগ নেই — অফলাইন কমান্ড (যেমন: ইউটিউব খোলো, ভলিউম বাড়াও, ২৫+২৫ কত, এখন কয়টা বাজে) সঙ্গে সঙ্গে কাজ করবে।",
+                            )
+                        }
+                        if (!firebaseOk) {
+                            throw com.example.ai.ShuvoAiUnavailableException(
+                                reasonCode = "firebase_missing",
+                                userMessageBn = "এই APK-তে Firebase ক্লাউড AI কনফিগার করা নেই (${com.example.core.FirebaseConfigStatus.diagnosticSummary()})। সব লোকাল কমান্ড (অ্যাপ খোলা, ভলিউম, হিসাব, সময়, রিমাইন্ডার) ইন্টারনেট ছাড়াই কাজ করবে।",
+                            )
+                        }
+                        _uiState.update {
+                            it.copy(
+                                pipelineStage = 3,
+                                lastDiagnosticLine = "AI: requesting (${com.example.core.FirebaseConfigStatus.diagnosticSummary()})",
+                            )
+                        }
                         store.recordCloudRequest()
-                        aiEngine.planCommand(
-                            rawCommand = cleaned,
-                            mode = mode.value,
-                            languageMode = profileSnapshot().languageMode,
-                            recentMemories = memories.value.map { "${it.topic}: ${it.content}" },
-                            contactRules = contactRules.value.map { "${it.contactName} (${it.relationship}) -> ${it.replyLanguage}/${it.tone}" },
-                            shortcuts = shortcuts.value.map { "${it.triggerPhrase}: ${it.actions.joinToString(", ")}" },
-                            replyTone = profileSnapshot().replyTone,
-                            onPartialReply = { partial ->
-                                if (commandSeqCounter.get() == cmdSeq) {
-                                    _uiState.update { it.copy(latestReply = partial) }
-                                }
-                            },
+                        withTimeoutOrNull(COMMAND_AI_WATCHDOG_MS) {
+                            aiEngine.planCommand(
+                                rawCommand = cleaned,
+                                mode = mode.value,
+                                languageMode = profileSnapshot().languageMode,
+                                recentMemories = memories.value.map { "${it.topic}: ${it.content}" },
+                                contactRules = contactRules.value.map { "${it.contactName} (${it.relationship}) -> ${it.replyLanguage}/${it.tone}" },
+                                shortcuts = shortcuts.value.map { "${it.triggerPhrase}: ${it.actions.joinToString(", ")}" },
+                                replyTone = profileSnapshot().replyTone,
+                                onPartialReply = { partial ->
+                                    if (commandSeqCounter.get() == cmdSeq) {
+                                        _uiState.update { it.copy(latestReply = partial) }
+                                    }
+                                },
+                            )
+                        } ?: throw com.example.ai.ShuvoAiUnavailableException(
+                            reasonCode = "watchdog_timeout",
+                            userMessageBn = "AI বিশ্লেষণ সময়মতো সাড়া দেয়নি (${COMMAND_AI_WATCHDOG_MS / 1000L}s)। ইন্টারনেট পরীক্ষা করে আবার চেষ্টা করুন অথবা সহজ লোকাল কমান্ড বলুন।",
                         )
                     }
                 }
@@ -1098,18 +1416,58 @@ class MainViewModel(
                         suggestedFollowUp = "ইন্টারনেট এলে পূর্ণ AI পরিকল্পনা পাবেন।",
                     )
                 } else {
+                    val diag = when (e) {
+                        is com.example.ai.ShuvoAiUnavailableException -> "AI: ${e.reasonCode}"
+                        else -> aiEngine.lastDiagnosticCode.ifBlank { "AI: ${e.javaClass.simpleName}" }
+                    }
+                    val honestReply = when (e) {
+                        is com.example.ai.ShuvoAiUnavailableException -> e.userMessageBn
+                        else -> "কমান্ডটি লোকাল কমান্ড তালিকায় মেলেনি এবং ক্লাউড AI উত্তর দিতে পারেনি (${e.javaClass.simpleName})। সহজভাবে বলুন যেমন: “ইউটিউব খোলো”, “ভলিউম বাড়াও”, “এখন কয়টা বাজে”।"
+                    }
+                    val suggestions = SmartFailureSuggester.suggest(cleaned)
                     _uiState.update {
                         it.copy(
                             isProcessing = false,
                             voicePhase = VoicePhase.IDLE,
                             pipelineStage = 0,
-                            smartSuggestions = SmartFailureSuggester.suggest(cleaned),
+                            latestReply = honestReply,
+                            latestSteps = listOf("কমান্ড শোনা হয়েছে", diag),
+                            lastDiagnosticLine = diag,
+                            smartSuggestions = suggestions,
                             multiStepProgress = listOf(
                                 MultiStepProgressItem("কমান্ড শোনা হয়েছে", StepStatus.DONE),
-                                MultiStepProgressItem("AI বিশ্লেষণ ব্যর্থ", StepStatus.FAILED),
+                                MultiStepProgressItem("AI বিশ্লেষণ ব্যর্থ ($diag)", StepStatus.FAILED),
                             ),
-                            errorMessage = e.localizedMessage ?: "AI কমান্ড বিশ্লেষণ ব্যর্থ হয়েছে।",
+                            errorMessage = honestReply,
                         )
+                    }
+                    onStageMarked?.invoke(VoicePipelineStage.ERROR, diag)
+                    onDiagnosticCommandFinished?.invoke(
+                        DiagnosticCommandOutcome(
+                            rawCommand = cleaned,
+                            intent = "UNRESOLVED",
+                            target = "NONE",
+                            functionName = "AI_FALLBACK",
+                            actionMethod = "none",
+                            securityStatus = "NOT_REACHED",
+                            actionStatus = "Failed",
+                            resultStatus = "Failure",
+                            aiUsed = true,
+                            aiReason = diag,
+                            errorNote = e.javaClass.simpleName,
+                            fromVoice = fromVoice,
+                        ),
+                    )
+                    if (profileSnapshot().voiceRepliesEnabled && !_uiState.value.isListening) {
+                        val spokenFail = when (e) {
+                            is com.example.ai.ShuvoAiUnavailableException -> when (e.reasonCode) {
+                                "offline" -> "ইন্টারনেট সংযোগ নেই। অফলাইন কমান্ডগুলো কাজ করবে।"
+                                "firebase_missing" -> "ক্লাউড এআই কনফিগার করা নেই। লোকাল কমান্ড ব্যবহার করুন।"
+                                else -> "এআই সময়মতো সাড়া দেয়নি। আবার চেষ্টা করুন।"
+                            }
+                            else -> "দুঃখিত, কমান্ডটি বিশ্লেষণ করতে পারিনি। আবার চেষ্টা করুন।"
+                        }
+                        onSpeak(spokenFail)
                     }
                     return@launch
                 }
@@ -1120,9 +1478,14 @@ class MainViewModel(
             val resolvedPath = when {
                 offlineMatch != null -> "LOCAL"
                 directAppMatch != null -> "APP_CACHE"
+                instantChatReply != null -> "LOCAL_CHAT"
                 aiEngine.lastCacheHit -> "AI_CACHE"
                 else -> "CLOUD_AI"
             }
+            if (offlineMatch == null) {
+                onStageMarked?.invoke(VoicePipelineStage.INTENT_DONE, "${resolvedPath.lowercase()}:${plan.actionType}")
+            }
+            onStageMarked?.invoke(VoicePipelineStage.TARGET_DONE, plan.targetValue.take(32))
             onStageMarked?.invoke(VoicePipelineStage.PROCESSING_COMPLETED, "${resolvedPath.lowercase()}:${plan.actionType}")
             val safeRisk = RiskEvaluator.classifyRisk(plan.actionType, cleaned, plan.riskLevel)
             val gate = RiskEvaluator.evaluate(
@@ -1131,6 +1494,7 @@ class MainViewModel(
                 riskLevel = safeRisk,
                 hasPinConfigured = hasPinConfigured(),
             )
+            onStageMarked?.invoke(VoicePipelineStage.SECURITY_DONE, "${safeRisk.value}:${if (gate.autoExecute) "auto" else "gate"}")
             val finalPlan = plan.copy(riskLevel = safeRisk)
 
             val logStatus = if (gate.autoExecute) "EXECUTING" else "AWAITING_CONFIRM"
@@ -1145,34 +1509,79 @@ class MainViewModel(
                     aiSummary = finalPlan.summary,
                     targetValue = finalPlan.targetValue,
                     steps = finalPlan.steps,
+                    inputSource = inputSource,
+                    timestampMs = submitWallMs,
                 )
             ).getOrDefault("")
 
             if (gate.autoExecute) {
+                if (commandSeqCounter.get() != cmdSeq) {
+                    if (logId.isNotBlank()) store.updateCommandStatus(logId, "CANCELLED", "বাতিল করা হয়েছে।")
+                    return@launch
+                }
                 val actionStartMs = android.os.SystemClock.elapsedRealtime()
+                onStageMarked?.invoke(VoicePipelineStage.ACTION_START, finalPlan.actionType)
                 onStageMarked?.invoke(VoicePipelineStage.ACTION_STARTED, finalPlan.actionType)
-                executePlan(context, logId, finalPlan, onSpeak)
+                val execOk = executePlan(context, logId, finalPlan, onSpeak)
                 val nowDoneMs = android.os.SystemClock.elapsedRealtime()
                 val actionMs = (nowDoneMs - actionStartMs).coerceAtLeast(0L)
                 val elapsedMs = (nowDoneMs - pipelineStartMs).coerceAtLeast(0L)
+                onStageMarked?.invoke(VoicePipelineStage.ACTION_DONE, "ok=$execOk ms=$actionMs")
                 onStageMarked?.invoke(VoicePipelineStage.ACTION_COMPLETED, "ms=$elapsedMs")
+                onStageMarked?.invoke(VoicePipelineStage.VERIFICATION_DONE, "ok=$execOk")
+                val usedAi = resolvedPath == "CLOUD_AI" || resolvedPath == "AI_CACHE"
+                val aiReasonLabel = when {
+                    resolvedPath == "CLOUD_AI" -> "cloud_ai_fallback_or_open_ended"
+                    resolvedPath == "AI_CACHE" -> "readonly_ai_cache_hit"
+                    resolvedPath.startsWith("LOCAL") -> "deterministic_local_fast_path"
+                    else -> resolvedPath.ifBlank { "NOT_USED" }
+                }
                 _uiState.update {
                     it.copy(
                         lastPipelineLatencyMs = elapsedMs,
+                        lastDiagnosticLine = "OK $resolvedPath p=${parseMs}ms a=${actionMs}ms t=${elapsedMs}ms",
                         lastLatencySnapshot = com.example.core.CommandLatencySnapshot(
                             path = resolvedPath,
                             parseMs = parseMs,
                             decisionMs = decisionMs,
                             actionMs = actionMs,
-                            aiFirstTokenMs = if (resolvedPath == "CLOUD_AI" || resolvedPath == "AI_CACHE") aiEngine.lastFirstTokenMs else -1L,
-                            aiTotalMs = if (resolvedPath == "CLOUD_AI" || resolvedPath == "AI_CACHE") aiEngine.lastTotalLatencyMs else -1L,
+                            aiFirstTokenMs = if (usedAi) aiEngine.lastFirstTokenMs else -1L,
+                            aiTotalMs = if (usedAi) aiEngine.lastTotalLatencyMs else -1L,
                             totalMs = elapsedMs,
-                            cacheHit = resolvedPath == "AI_CACHE" || resolvedPath == "APP_CACHE",
+                            cacheHit = resolvedPath == "AI_CACHE" || resolvedPath == "APP_CACHE" || resolvedPath == "LOCAL_CHAT",
                         ),
+                        lastCmdIntent = finalPlan.normalizedIntent.ifBlank { "UNMEASURED" },
+                        lastCmdTarget = finalPlan.targetValue.ifBlank { "NONE" },
+                        lastCmdActionFn = finalPlan.actionType.ifBlank { "UNMEASURED" },
+                        lastCmdActionMethod = lastExecutedActionMethod.ifBlank { "direct" },
+                        lastCmdActionOk = execOk,
+                        lastCmdActionMs = actionMs,
+                        lastCmdAiUsed = usedAi,
+                        lastCmdAiReason = aiReasonLabel,
+                        lastCmdAiLatencyMs = if (usedAi) aiEngine.lastTotalLatencyMs else -1L,
+                        lastCmdSecurityStatus = "${safeRisk.value}:AUTO",
                         transcriptStatusHint = "",
                     )
                 }
+                onDiagnosticCommandFinished?.invoke(
+                    DiagnosticCommandOutcome(
+                        rawCommand = cleaned,
+                        intent = finalPlan.normalizedIntent.ifBlank { "UNMEASURED" },
+                        target = finalPlan.targetValue.ifBlank { "NONE" },
+                        functionName = finalPlan.actionType.ifBlank { "UNMEASURED" },
+                        actionMethod = lastExecutedActionMethod.ifBlank { "direct" },
+                        securityStatus = "${safeRisk.value}:AUTO",
+                        actionStatus = if (execOk) "Success" else "Failed",
+                        resultStatus = if (execOk) "Success" else "Failure",
+                        aiUsed = usedAi,
+                        aiReason = aiReasonLabel,
+                        errorNote = if (!execOk) "exec_returned_false" else "",
+                        fromVoice = fromVoice,
+                    ),
+                )
             } else {
+                val usedAi = resolvedPath == "CLOUD_AI" || resolvedPath == "AI_CACHE"
+                val secStatus = "${safeRisk.value}:${if (gate.needsPin) "GATE_PIN" else "GATE_CONFIRM"}"
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
@@ -1187,6 +1596,14 @@ class MainViewModel(
                             )
                         },
                         latestFollowUp = finalPlan.suggestedFollowUp,
+                        lastCmdIntent = finalPlan.normalizedIntent.ifBlank { "UNMEASURED" },
+                        lastCmdTarget = finalPlan.targetValue.ifBlank { "NONE" },
+                        lastCmdActionFn = finalPlan.actionType.ifBlank { "UNMEASURED" },
+                        lastCmdActionMethod = "security_gate",
+                        lastCmdActionOk = null,
+                        lastCmdAiUsed = usedAi,
+                        lastCmdAiReason = if (usedAi) resolvedPath else "NOT_USED",
+                        lastCmdSecurityStatus = secStatus,
                         pendingAction = PendingAction(
                             logId = logId,
                             rawCommand = cleaned,
@@ -1196,7 +1613,28 @@ class MainViewModel(
                         )
                     )
                 }
+                onDiagnosticCommandFinished?.invoke(
+                    DiagnosticCommandOutcome(
+                        rawCommand = cleaned,
+                        intent = finalPlan.normalizedIntent.ifBlank { "UNMEASURED" },
+                        target = finalPlan.targetValue.ifBlank { "NONE" },
+                        functionName = finalPlan.actionType.ifBlank { "UNMEASURED" },
+                        actionMethod = "security_gate",
+                        securityStatus = secStatus,
+                        actionStatus = "GATE_BLOCKED",
+                        resultStatus = "AWAITING_CONFIRM",
+                        aiUsed = usedAi,
+                        aiReason = if (usedAi) resolvedPath else "deterministic_local_fast_path",
+                        errorNote = "",
+                        fromVoice = fromVoice,
+                    ),
+                )
                 if (profileSnapshot().voiceRepliesEnabled && !_uiState.value.isListening) onSpeak(gate.reasonBn)
+            }
+            } finally {
+                if (commandSeqCounter.get() == cmdSeq && _uiState.value.isProcessing) {
+                    _uiState.update { it.copy(isProcessing = false, voicePhase = VoicePhase.IDLE) }
+                }
             }
         }
     }
@@ -1226,7 +1664,9 @@ class MainViewModel(
             _uiState.update { it.copy(showPinDialog = true, pinError = null) }
             return
         }
+        val approveSeq = commandSeqCounter.incrementAndGet()
         viewModelScope.launch {
+            if (commandSeqCounter.get() != approveSeq) return@launch
             _uiState.update { it.copy(pendingAction = null, isProcessing = true, voicePhase = VoicePhase.EXECUTING) }
             executePlan(context, pending.logId, pending.plan, onSpeak)
         }
@@ -1289,7 +1729,9 @@ class MainViewModel(
                 pendingAction = null,
             )
         }
+        val pinExecSeq = commandSeqCounter.incrementAndGet()
         viewModelScope.launch {
+            if (commandSeqCounter.get() != pinExecSeq) return@launch
             _uiState.update { it.copy(isProcessing = true, voicePhase = VoicePhase.EXECUTING) }
             executePlan(context, pending.logId, pending.plan, onSpeak)
         }
@@ -1326,9 +1768,12 @@ class MainViewModel(
         var executionOk = true
         var needsAccessibilityGuide = false
 
+        lastExecutedActionMethod = "in_app_handler"
+
         fun applyResult(res: ActionExecutionResult) {
             executionOk = res.ok
             resultNote = res.messageBn
+            lastExecutedActionMethod = res.method.ifBlank { "direct" }
             if (res.needsAccessibilityGuide) needsAccessibilityGuide = true
         }
 
@@ -1342,7 +1787,36 @@ class MainViewModel(
                 val customAliasMap = store.getAppAliasesSnapshot().associate {
                     it.alias to it.targetPackage.ifBlank { it.targetLabel }
                 }
-                applyResult(DeviceActionExecutor.launchApp(context, plan.targetValue, customAliasMap))
+                val indexedHit = cachedAppIndex.lookupExactOrAlias(plan.targetValue, customAliasMap)
+                if (indexedHit != null) {
+                    val outcome = AppLauncherResolver.launchAppEntry(context, indexedHit.app)
+                    applyResult(
+                        when (outcome) {
+                            is com.example.core.AppLaunchOutcome.Launched -> ActionExecutionResult(
+                                ok = true,
+                                messageBn = "${outcome.appName} চালু করা হয়েছে।",
+                                method = "index_${outcome.method}",
+                            )
+                            is com.example.core.AppLaunchOutcome.Failed -> ActionExecutionResult(
+                                ok = false,
+                                messageBn = "“${outcome.appName}” চালু করতে পারিনি: ${outcome.reason}",
+                                method = "launch_failed",
+                            )
+                            is com.example.core.AppLaunchOutcome.NeedsAppName -> ActionExecutionResult(
+                                ok = false,
+                                messageBn = outcome.messageBn,
+                                method = "needs_app_name",
+                            )
+                            is com.example.core.AppLaunchOutcome.NotFound -> ActionExecutionResult(
+                                ok = false,
+                                messageBn = "আমি “${outcome.requestedName}” খুঁজে পাচ্ছি না। অ্যাপটি ইনস্টল করা আছে কি না দেখুন।",
+                                method = "not_found",
+                            )
+                        }
+                    )
+                } else {
+                    applyResult(DeviceActionExecutor.launchApp(context, plan.targetValue, customAliasMap))
+                }
             }
             "BANGLA_CALENDAR" -> {
                 executionOk = true
@@ -1374,7 +1848,7 @@ class MainViewModel(
                 resultNote = "ছবি বাছাই করে পড়ে শোনানোর জন্য ভিশন স্ক্যানার খোলা হয়েছে।"
             }
             "SET_APP_ALIAS" -> {
-                val installed = AppLauncherResolver.queryInstalledLaunchableApps(context)
+                val installed = getCachedInstalledApps(context)
                 val match = AppLauncherResolver.findBestMatch(plan.targetValue, installed, minScore = 70)
                 if (match != null && plan.payloadText.isNotBlank()) {
                     saveAppAlias(plan.payloadText, match.app.packageName, match.app.label)
@@ -1454,7 +1928,11 @@ class MainViewModel(
             "GO_BACK" -> applyResult(DeviceActionExecutor.performGoBack())
             "GO_HOME" -> applyResult(DeviceActionExecutor.performGoHome(context))
             "OPEN_NOTIFICATIONS" -> applyResult(DeviceActionExecutor.performOpenNotifications())
-            "OPEN_QUICK_SETTINGS" -> applyResult(DeviceActionExecutor.performOpenQuickSettings())
+            "OPEN_QUICK_SETTINGS" -> if (plan.targetValue.equals("FLASHLIGHT", ignoreCase = true)) {
+                applyResult(DeviceActionExecutor.performFlashlight(context, plan.payloadText.ifBlank { "TOGGLE" }))
+            } else {
+                applyResult(DeviceActionExecutor.performOpenQuickSettings())
+            }
             "LOCK_SCREEN" -> applyResult(DeviceActionExecutor.performLockScreen())
             "SCREEN_WAKE" -> {
                 executionOk = false
@@ -1687,29 +2165,30 @@ class MainViewModel(
                 resultNote = plan.spokenReplyBn.ifBlank { "অনুবাদ স্টুডিও খোলা হয়েছে।" }
             }
             "MONEY_TRANSFER" -> resultNote = com.example.core.ShuvoResponseProtocol.formatSecurityBlocked("টাকা পাঠানো বা OTP/PIN সংক্রান্ত কাজ আমি নিজে সম্পন্ন করি না। অনুগ্রহ করে সংশ্লিষ্ট ব্যাংক/মোবাইল ব্যাংকিং অ্যাপে নিজে যাচাই করে নিশ্চিত করুন।")
+            "INFO", "CHAT_REPLY" -> {
+                executionOk = true
+                resultNote = plan.spokenReplyBn.ifBlank { plan.summary }
+            }
             "SHORTCUT" -> resultNote = "শর্টকাট '${plan.summary}' অনুমোদিত হয়েছে। আর্থিক বা সংবেদনশীল ধাপগুলো (${plan.payloadText}) সংশ্লিষ্ট অ্যাপে নিজে যাচাই করে সম্পন্ন করুন।"
-        }
-
-        if (logId.isNotBlank()) {
-            store.updateCommandStatus(
-                logId,
-                if (executionOk) "COMPLETED" else "FAILED",
-                resultNote,
-            )
         }
 
         val updatedSteps = plan.steps.mapIndexed { idx, s ->
             val st = if (!executionOk && idx == plan.steps.lastIndex) StepStatus.FAILED else StepStatus.DONE
             MultiStepProgressItem(s, st)
         }
-        store.recordLocalAction()
+        val upperAction = plan.actionType.uppercase()
+        val isPureReply = upperAction == "INFO" || upperAction == "CHAT_REPLY" ||
+            plan.normalizedIntent.equals("LOCAL_CHAT", ignoreCase = true)
+        if (!isPureReply) {
+            store.recordLocalAction()
+        }
         val pSnap = profileSnapshot()
-        val isLowBattery = DeviceActionExecutor.readBatteryTelemetry(context).percent in 1..15
-        val isSafety = plan.riskLevel == RiskLevel.HIGH || plan.actionType.uppercase() in setOf("SOS", "DELETE_DATA", "MONEY_TRANSFER")
-        val protocolNote = if (executionOk) {
-            com.example.core.ShuvoResponseProtocol.formatSingleSuccess(resultNote)
-        } else {
-            com.example.core.ShuvoResponseProtocol.formatFailure(resultNote)
+        val isLowBattery = getCachedBatteryPercent(context) in 1..15
+        val isSafety = plan.riskLevel == RiskLevel.HIGH || upperAction in setOf("SOS", "DELETE_DATA", "MONEY_TRANSFER")
+        val protocolNote = when {
+            !executionOk -> com.example.core.ShuvoResponseProtocol.formatFailure(resultNote)
+            isPureReply -> com.example.core.ShuvoResponseProtocol.stripRedundantPrompt(resultNote)
+            else -> com.example.core.ShuvoResponseProtocol.formatSingleSuccess(resultNote)
         }
         val formattedNote = ResponseLengthFormatter.format(
             rawReply = protocolNote,
@@ -1717,31 +2196,53 @@ class MainViewModel(
             forceConcise = pSnap.drivingModeEnabled || isLowBattery,
             isSafetyWarning = isSafety,
         )
+        if (logId.isNotBlank()) {
+            store.updateCommandStatus(
+                logId = logId,
+                status = if (executionOk) "COMPLETED" else "FAILED",
+                summary = resultNote,
+                responseText = formattedNote,
+            )
+        }
         val suggestions = if (!executionOk) SmartFailureSuggester.suggest(plan.payloadText.ifBlank { plan.targetValue }) else emptyList()
         _uiState.update {
             val nextCtx = if (executionOk) {
+                val nowWallMs = System.currentTimeMillis()
+                val newActionType = plan.actionType.uppercase()
+                val nextOpenedApp = when (newActionType) {
+                    "OPEN_APP" -> plan.targetValue.ifBlank { it.voiceContext.lastOpenedApp }
+                    "OPEN_CAMERA" -> "Camera"
+                    "OPEN_GALLERY" -> "Gallery"
+                    "OPEN_BROWSER" -> "Chrome"
+                    "OPEN_EMAIL" -> "Gmail"
+                    "MAPS" -> "Maps"
+                    "OPEN_MUSIC" -> "Music"
+                    else -> it.voiceContext.lastOpenedApp
+                }
+                val appChanged = nextOpenedApp.isNotBlank() &&
+                    it.voiceContext.lastOpenedApp.isNotBlank() &&
+                    !nextOpenedApp.equals(it.voiceContext.lastOpenedApp, ignoreCase = true)
+                val actionChanged = newActionType.isNotBlank() &&
+                    it.voiceContext.lastActionType.isNotBlank() &&
+                    (newActionType != it.voiceContext.lastActionType ||
+                        plan.targetValue != it.voiceContext.lastTargetValue)
                 it.voiceContext.copy(
-                    lastOpenedApp = when (plan.actionType.uppercase()) {
-                        "OPEN_APP" -> plan.targetValue.ifBlank { it.voiceContext.lastOpenedApp }
-                        "OPEN_CAMERA" -> "Camera"
-                        "OPEN_GALLERY" -> "Gallery"
-                        "OPEN_BROWSER" -> "Chrome"
-                        "OPEN_EMAIL" -> "Gmail"
-                        "MAPS" -> "Maps"
-                        "OPEN_MUSIC" -> "Music"
-                        else -> it.voiceContext.lastOpenedApp
-                    },
-                    lastActionType = plan.actionType.uppercase(),
+                    lastOpenedApp = nextOpenedApp,
+                    lastActionType = newActionType,
                     lastTargetValue = plan.targetValue,
-                    lastDraftKind = when (plan.actionType.uppercase()) {
+                    previousOpenedApp = if (appChanged) it.voiceContext.lastOpenedApp else it.voiceContext.previousOpenedApp,
+                    previousActionType = if (actionChanged) it.voiceContext.lastActionType else it.voiceContext.previousActionType,
+                    previousTargetValue = if (actionChanged) it.voiceContext.lastTargetValue else it.voiceContext.previousTargetValue,
+                    previousTimestampMs = if (appChanged || actionChanged) it.voiceContext.lastTimestampMs else it.voiceContext.previousTimestampMs,
+                    lastDraftKind = when (newActionType) {
                         "SMS", "DRAFT_MESSAGE" -> "SMS"
                         "EMAIL" -> "EMAIL"
                         else -> it.voiceContext.lastDraftKind
                     },
-                    lastDraftRecipient = if (plan.actionType.uppercase() in setOf("SMS", "EMAIL")) plan.targetValue else it.voiceContext.lastDraftRecipient,
-                    lastDraftBody = if (plan.actionType.uppercase() in setOf("SMS", "EMAIL", "SMART_REPLY")) plan.payloadText else it.voiceContext.lastDraftBody,
-                    pendingSmsRecipient = if (plan.actionType.uppercase() == "SMS") "" else it.voiceContext.pendingSmsRecipient,
-                    lastTimestampMs = System.currentTimeMillis(),
+                    lastDraftRecipient = if (newActionType in setOf("SMS", "EMAIL")) plan.targetValue else it.voiceContext.lastDraftRecipient,
+                    lastDraftBody = if (newActionType in setOf("SMS", "EMAIL", "SMART_REPLY")) plan.payloadText else it.voiceContext.lastDraftBody,
+                    pendingSmsRecipient = if (newActionType == "SMS") "" else it.voiceContext.pendingSmsRecipient,
+                    lastTimestampMs = nowWallMs,
                 )
             } else it.voiceContext
 
@@ -1757,6 +2258,8 @@ class MainViewModel(
                 latestFollowUp = if (executionOk) plan.suggestedFollowUp else "প্রয়োজনে অন্যভাবে বা স্পষ্ট করে আবার বলুন।",
                 showAccessibilityGuide = needsAccessibilityGuide || it.showAccessibilityGuide,
                 errorMessage = if (!executionOk && !needsAccessibilityGuide) formattedNote else it.errorMessage,
+                lastSpokenActionType = plan.actionType.uppercase(),
+                lastSpokenIsError = !executionOk,
             )
         }
         if (pSnap.voiceRepliesEnabled && formattedNote.isNotBlank() && !_uiState.value.isListening) {
@@ -1792,10 +2295,21 @@ class MainViewModel(
 
     fun generateDailyBriefing(onSpeak: (String) -> Unit) {
         _uiState.update { it.copy(isProcessing = true, pipelineStage = 3, latestReply = "") }
-        val openReminders = reminders.value.filter { !it.completed }.take(6).joinToString("; ") { "${it.title} (${it.scheduledTimeText})" }
+        val openRemindersList = reminders.value.filter { !it.completed }.take(6)
+        val openReminders = openRemindersList.joinToString("; ") { "${it.title} (${it.scheduledTimeText})" }
         val recentCmds = commandLogs.value.take(6).joinToString("; ") { it.rawCommand }
         val totalSpend = com.example.core.InsightsEngine.build(expenses.value, emptyList(), emptyList()).currentMonthExpense
-        viewModelScope.launch {
+        val localBriefing = buildString {
+            append("আজকের লোকাল ব্রিফিং: ")
+            if (openRemindersList.isNotEmpty()) {
+                append("বাকি রিমাইন্ডার ${openRemindersList.size}টি (প্রথমটি: ${openRemindersList.first().title})। ")
+            } else {
+                append("কোনো বাকি রিমাইন্ডার নেই। ")
+            }
+            append("মোট রেকর্ডকৃত কমান্ড ${commandLogs.value.size}টি এবং চলতি মাসের খরচ ৳${totalSpend.toInt()}।")
+        }
+        activeCommandJob?.cancel()
+        activeCommandJob = viewModelScope.launch {
             try {
                 val prompt = """
                     Create a concise, friendly daily briefing in natural Bangla (under 110 words) for Shuvo AI user.
@@ -1805,14 +2319,17 @@ class MainViewModel(
                     Include: quick greeting, priority reminder, expense snapshot, and 1 helpful tip.
                 """.trimIndent()
                 store.recordCloudRequest()
-                val text = aiEngine.streamText(prompt) { partial ->
-                    _uiState.update { it.copy(latestReply = partial) }
-                }
+                val text = withTimeoutOrNull(COMMAND_AI_WATCHDOG_MS) {
+                    aiEngine.streamText(prompt) { partial ->
+                        _uiState.update { it.copy(latestReply = partial) }
+                    }
+                } ?: throw com.example.ai.ShuvoAiUnavailableException("watchdog_timeout", localBriefing)
                 _uiState.update {
                     it.copy(
                         isProcessing = false,
                         pipelineStage = 5,
                         latestReply = text,
+                        lastDiagnosticLine = aiEngine.lastDiagnosticCode.ifBlank { "AI: briefing_ok" },
                         latestSteps = listOf("লগ ও রিমাইন্ডার সংগ্রহ", "AI সারসংক্ষেপ তৈরি", "ভয়েস প্লেব্যাক"),
                     )
                 }
@@ -1820,7 +2337,22 @@ class MainViewModel(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _uiState.update { it.copy(isProcessing = false, pipelineStage = 0, errorMessage = e.localizedMessage ?: "সারসংক্ষেপ তৈরি ব্যর্থ।") }
+                val diag = if (e is com.example.ai.ShuvoAiUnavailableException) "AI: ${e.reasonCode} -> local" else "AI: err -> local"
+                _uiState.update {
+                    it.copy(
+                        isProcessing = false,
+                        voicePhase = VoicePhase.IDLE,
+                        pipelineStage = 5,
+                        latestReply = localBriefing,
+                        lastDiagnosticLine = diag,
+                        latestSteps = listOf("লোকাল রিমাইন্ডার সংগ্রহ", "লোকাল ব্রিফিং তৈরি"),
+                    )
+                }
+                if (profileSnapshot().voiceRepliesEnabled) onSpeak(localBriefing)
+            } finally {
+                if (_uiState.value.isProcessing) {
+                    _uiState.update { it.copy(isProcessing = false, voicePhase = VoicePhase.IDLE) }
+                }
             }
         }
     }
@@ -1830,15 +2362,20 @@ class MainViewModel(
         viewModelScope.launch {
             try {
                 store.recordCloudRequest()
-                val res = aiEngine.analyzeImage(bitmap, promptText.ifBlank { "এই ছবিটি বিশ্লেষণ করুন ও কোনো লেখা থাকলে পড়ুন।" }) { partial ->
-                    _uiState.update { it.copy(visionResult = partial) }
-                }
+                val res = withTimeoutOrNull(TOOL_AI_WATCHDOG_MS) {
+                    aiEngine.analyzeImage(bitmap, promptText.ifBlank { "এই ছবিটি বিশ্লেষণ করুন ও কোনো লেখা থাকলে পড়ুন।" }) { partial ->
+                        _uiState.update { it.copy(visionResult = partial) }
+                    }
+                } ?: throw com.example.ai.ShuvoAiUnavailableException("timeout", "ছবি বিশ্লেষণ সময়মতো সাড়া দেয়নি (${TOOL_AI_WATCHDOG_MS / 1000L}s)।")
                 _uiState.update { it.copy(visionLoading = false, visionResult = res) }
                 if (profileSnapshot().voiceRepliesEnabled) onSpeak(res)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _uiState.update { it.copy(visionLoading = false, errorMessage = e.localizedMessage ?: "ছবি বিশ্লেষণ ব্যর্থ হয়েছে।") }
+                val msg = if (e is com.example.ai.ShuvoAiUnavailableException) e.userMessageBn else (e.localizedMessage ?: "ছবি বিশ্লেষণ ব্যর্থ হয়েছে।")
+                _uiState.update { it.copy(visionLoading = false, visionResult = msg, errorMessage = msg) }
+            } finally {
+                if (_uiState.value.visionLoading) _uiState.update { it.copy(visionLoading = false) }
             }
         }
     }
@@ -1850,15 +2387,20 @@ class MainViewModel(
             try {
                 val prompt = "Translate naturally into $targetLang without extra commentary:\n$input"
                 store.recordCloudRequest()
-                val res = aiEngine.streamText(prompt) { partial ->
-                    _uiState.update { it.copy(translateResult = partial) }
-                }
+                val res = withTimeoutOrNull(TOOL_AI_WATCHDOG_MS) {
+                    aiEngine.streamText(prompt) { partial ->
+                        _uiState.update { it.copy(translateResult = partial) }
+                    }
+                } ?: throw com.example.ai.ShuvoAiUnavailableException("timeout", "অনুবাদ সময়মতো সাড়া দেয়নি (${TOOL_AI_WATCHDOG_MS / 1000L}s)।")
                 _uiState.update { it.copy(translateLoading = false, translateResult = res) }
                 if (profileSnapshot().voiceRepliesEnabled) onSpeak(res)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _uiState.update { it.copy(translateLoading = false, errorMessage = e.localizedMessage ?: "অনুবাদ ব্যর্থ হয়েছে।") }
+                val msg = if (e is com.example.ai.ShuvoAiUnavailableException) e.userMessageBn else (e.localizedMessage ?: "অনুবাদ ব্যর্থ হয়েছে।")
+                _uiState.update { it.copy(translateLoading = false, translateResult = msg, errorMessage = msg) }
+            } finally {
+                if (_uiState.value.translateLoading) _uiState.update { it.copy(translateLoading = false) }
             }
         }
     }
@@ -1874,15 +2416,20 @@ class MainViewModel(
                     "$topic"
                 """.trimIndent()
                 store.recordCloudRequest()
-                val res = aiEngine.streamText(prompt) { partial ->
-                    _uiState.update { it.copy(tutorResult = partial) }
-                }
+                val res = withTimeoutOrNull(TOOL_AI_WATCHDOG_MS) {
+                    aiEngine.streamText(prompt) { partial ->
+                        _uiState.update { it.copy(tutorResult = partial) }
+                    }
+                } ?: throw com.example.ai.ShuvoAiUnavailableException("timeout", "টিউটর সময়মতো সাড়া দেয়নি (${TOOL_AI_WATCHDOG_MS / 1000L}s)।")
                 _uiState.update { it.copy(tutorLoading = false, tutorResult = res) }
                 if (profileSnapshot().voiceRepliesEnabled) onSpeak(res.take(280))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _uiState.update { it.copy(tutorLoading = false, errorMessage = e.localizedMessage ?: "টিউটর উত্তর ব্যর্থ।") }
+                val msg = if (e is com.example.ai.ShuvoAiUnavailableException) e.userMessageBn else (e.localizedMessage ?: "টিউটর উত্তর ব্যর্থ।")
+                _uiState.update { it.copy(tutorLoading = false, tutorResult = msg, errorMessage = msg) }
+            } finally {
+                if (_uiState.value.tutorLoading) _uiState.update { it.copy(tutorLoading = false) }
             }
         }
     }
@@ -1896,14 +2443,19 @@ class MainViewModel(
             try {
                 val prompt = "Write a ready-to-send $kind draft. $langTone. Include hashtags if social media post. Topic: $topic"
                 store.recordCloudRequest()
-                val res = aiEngine.streamText(prompt) { partial ->
-                    _uiState.update { it.copy(draftResult = partial) }
-                }
+                val res = withTimeoutOrNull(TOOL_AI_WATCHDOG_MS) {
+                    aiEngine.streamText(prompt) { partial ->
+                        _uiState.update { it.copy(draftResult = partial) }
+                    }
+                } ?: throw com.example.ai.ShuvoAiUnavailableException("timeout", "খসড়া তৈরি সময়মতো সাড়া দেয়নি (${TOOL_AI_WATCHDOG_MS / 1000L}s)।")
                 _uiState.update { it.copy(draftLoading = false, draftResult = res) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                _uiState.update { it.copy(draftLoading = false, errorMessage = e.localizedMessage ?: "খসড়া তৈরি ব্যর্থ।") }
+                val msg = if (e is com.example.ai.ShuvoAiUnavailableException) e.userMessageBn else (e.localizedMessage ?: "খসড়া তৈরি ব্যর্থ।")
+                _uiState.update { it.copy(draftLoading = false, draftResult = msg, errorMessage = msg) }
+            } finally {
+                if (_uiState.value.draftLoading) _uiState.update { it.copy(draftLoading = false) }
             }
         }
     }
@@ -1933,14 +2485,18 @@ class MainViewModel(
                     $text
                 """.trimIndent()
                 store.recordCloudRequest()
-                val res = aiEngine.streamText(prompt) { partial ->
-                    _uiState.update { it.copy(scamAiExplanation = partial) }
-                }
+                val res = withTimeoutOrNull(TOOL_AI_WATCHDOG_MS) {
+                    aiEngine.streamText(prompt) { partial ->
+                        _uiState.update { it.copy(scamAiExplanation = partial) }
+                    }
+                } ?: "AI বিশ্লেষণ সময়মতো সাড়া দেয়নি; উপরের লোকাল নিরাপত্তা রিপোর্ট দেখুন।"
                 _uiState.update { it.copy(scamLoading = false, scamAiExplanation = res) }
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 _uiState.update { it.copy(scamLoading = false, scamAiExplanation = "AI বিশ্লেষণ অনুপলব্ধ; উপরের লোকাল নিরাপত্তা রিপোর্ট দেখুন।") }
+            } finally {
+                if (_uiState.value.scamLoading) _uiState.update { it.copy(scamLoading = false) }
             }
         }
     }
@@ -2086,6 +2642,9 @@ class MainViewModel(
                 status = "COMPLETED",
                 aiSummary = reply,
                 steps = shortcut.actions,
+                inputSource = "TYPED",
+                responseText = reply,
+                timestampMs = System.currentTimeMillis(),
             )
         )
         _uiState.update {
@@ -2217,6 +2776,12 @@ class MainViewModel(
         showMessage("অফলাইন জরুরি কার্ড শুধু এই ফোনে সংরক্ষিত হয়েছে।")
     }
 
+    fun deleteCommandLog(id: String) {
+        if (id.isBlank()) return
+        store.deleteCommandLog(id)
+        showMessage("হিস্ট্রি রেকর্ডটি মুছে ফেলা হয়েছে।")
+    }
+
     fun clearCommandHistoryOnly() {
         store.clearCommandHistoryOnly()
         showMessage("কমান্ড হিস্ট্রি পরিষ্কার করা হয়েছে।")
@@ -2322,6 +2887,7 @@ class MainViewModel(
 
     override fun onCleared() {
         focusTimerJob?.cancel()
+        activeCommandJob?.cancel()
         super.onCleared()
     }
 
@@ -2330,5 +2896,7 @@ class MainViewModel(
 
     companion object {
         private const val TAG = "MainViewModel"
+        const val COMMAND_AI_WATCHDOG_MS = 8_000L
+        const val TOOL_AI_WATCHDOG_MS = 12_000L
     }
 }

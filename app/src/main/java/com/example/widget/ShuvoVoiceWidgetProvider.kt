@@ -11,6 +11,7 @@ import android.widget.RemoteViews
 import com.example.MainActivity
 import com.example.R
 import com.example.data.LocalShuvoStore
+import com.example.service.ShuvoHandsFreeWakeService
 
 /**
  * Idea #1: Interactive home-screen voice & Auto/Manual mode widget for Shuvo AI.
@@ -29,6 +30,11 @@ class ShuvoVoiceWidgetProvider : AppWidgetProvider() {
             val current = readCurrentMode(context)
             val next = if (current == "AUTO") "MANUAL" else "AUTO"
             store.updateProfileFields(mapOf("assistantMode" to next))
+            if (next == "MANUAL") {
+                try {
+                    ShuvoHandsFreeWakeService.stop(context)
+                } catch (_: Exception) {}
+            }
             refreshAll(context)
         }
     }

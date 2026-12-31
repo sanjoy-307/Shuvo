@@ -15,14 +15,23 @@ class ShuvoQuickTileService : TileService() {
 
     override fun onStartListening() {
         super.onStartListening()
+        val isAuto = readIsAutoMode()
         qsTile?.let { tile ->
-            tile.state = Tile.STATE_ACTIVE
+            tile.state = if (isAuto) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             tile.label = "Shuvo Voice"
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                tile.subtitle = "হে শুভ"
+                tile.subtitle = if (isAuto) "অটো • হে শুভ" else "ম্যানুয়াল মোড"
             }
             tile.updateTile()
         }
+    }
+
+    private fun readIsAutoMode(): Boolean = try {
+        val prefs = getSharedPreferences("shuvo_ai_local_store", MODE_PRIVATE)
+        val raw = prefs.getString("profile", null) ?: return true
+        org.json.JSONObject(raw).optString("assistantMode", "AUTO") != "MANUAL"
+    } catch (_: Exception) {
+        true
     }
 
     override fun onClick() {
